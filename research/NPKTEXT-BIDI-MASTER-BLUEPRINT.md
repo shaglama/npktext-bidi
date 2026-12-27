@@ -2,14 +2,14 @@ Model: Neon
 Date: 2026-12-27
 Project: `npktext-bidi` — Unicode 18.0.0 UAX #9 Bidirectional Layout, Trojan-Source Defense & Split-Caret Engine in Nitpick
 Target Repository: `https://github.com/shaglama/npktext-bidi` (initial commit `389a115e83ab196a8a9ddfa8663b2a62d91ac71f`, `Apache-2.0`)
-Companion Repositories: `npktext-shape` (`c7bd6c3`), `npkgui` (`80aed38`), `nitpick-ide` (`nitpickd`)
+Companion Repositories: `npktext-shape` (`c7bd6c3`), `npkgui` (`80aed38`), `npkforge` (`nitpickd`)
 Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no-wildx`, zero-libc, guaranteed `O(N)` linear time, `861,948/861,948` Unicode 18.0.0 conformance, Z3/`npkprove` + NIKOS `SAFE`)
 
 # `npktext-bidi` Master Engineering Blueprint & Agent Execution Plan
 
 ## 1. Executive Architectural Mandate & Specification Baseline
 
-`npktext-bidi` is Nitpick's native, zero-libc, linear-time implementation of the **Unicode Bidirectional Algorithm (UAX #9, Revision 52 for Unicode 18.0.0, released September 16, 2026)**, integrated with **Trojan Source (`CVE-2021-42574`) / UTS #39 / UAX #9 `HL4` structured-code spoofing detection** and **interactive multi-line GUI cursor/selection geometry** for `npkgui` and `nitpick-ide`.
+`npktext-bidi` is Nitpick's native, zero-libc, linear-time implementation of the **Unicode Bidirectional Algorithm (UAX #9, Revision 52 for Unicode 18.0.0, released September 16, 2026)**, integrated with **Trojan Source (`CVE-2021-42574`) / UTS #39 / UAX #9 `HL4` structured-code spoofing detection** and **interactive multi-line GUI cursor/selection geometry** for `npkgui` and `npkforge`.
 
 Existing C and Rust bidi engines highlight why a ground-up, formally verified Nitpick architecture is essential:
 - **Algorithmic Complexity & Memory Bugs in C (`FriBidi` 1.0.16 -> 1.0.18, Oct 2026)**: Recent `FriBidi` releases had to patch multiple **quadratic `O(N^2)` DoS traps** (on back-to-back isolate sequences, deeply nested isolates with paired brackets, `FSI` base-direction scans, and `fribidi_reorder_line()`), alongside **out-of-bounds writes** in `fribidi_remove_bidi_marks()`, stack buffer overflows, `aarch64` unsigned-`char` OOB reads, 32-bit run-pool integer overflows, and subtle `X5a..X5c`/`X7` overflow-isolate and `BD16` per-IRS 63-bracket-stack isolation bugs.
@@ -22,7 +22,7 @@ The FriBidi release numbers and the RustSec id in the list above were not re-ver
 1. **Guaranteed `O(N)` Time & Bounded Stack Constants (`0` Recursion, `0` Quadratic Scans)**: Pre-links matching isolate pairs (`LRI`/`RLI`/`FSI` <-> `PDI`) in one `O(N)` forward pass with a paragraph-sized index stack (`BD9` matching has no depth limit, unlike the `127`-slot `DirStatusEntry` stack of `X1..X8`) so `P2`/`FSI` first-strong scans never re-walk nested isolates; bounds `BD16`/`N0` bracket pairing strictly to UAX #9's **`63`-entry stack per Isolating Run Sequence** with `O(1)` canonical bracket lookup.
 2. **Zero-Deletion Retaining-Index Architecture**: Rule `X9` (`RLE`, `LRE`, `RLO`, `LRO`, `PDF`, `BN`) marks slots `LEVEL_REMOVED = -1i8` in-place rather than compacting or copying the caller's UTF-8 string. Every character retains its exact `(utf8_byte_offset, utf8_byte_len, scalar_index)` throughout `P1..L4`.
 3. **Static `< 22 KiB` 3-Stage Unicode 18.0.0 RODATA Trie + `uint64` SWAR / `simd<uint8, 16>` Pure-LTR Fast Path**: Pure ASCII / pure-LTR Latin paragraphs bypass `X1..N2` in nanoseconds with zero scratch traffic, emitting a single level-`0` `BidiRun`.
-4. **First-Class `HL4` Structured-Code & Trojan-Source (`CVE-2021-42574`) Guard**: Emits zero-cost security bitflags and span diagnostics during `X1..X8` whenever bidi overrides/isolates/marks appear unclosed across line, string-literal, comment, or identifier boundaries—serving both `npkgui` text widgets and `nitpick-ide` / `npkc` source auditing.
+4. **First-Class `HL4` Structured-Code & Trojan-Source (`CVE-2021-42574`) Guard**: Emits zero-cost security bitflags and span diagnostics during `X1..X8` whenever bidi overrides/isolates/marks appear unclosed across line, string-literal, comment, or identifier boundaries—serving both `npkgui` text widgets and `npkforge` / `npkc` source auditing.
 5. **Exact HarfBuzz-Compatible `npktext-shape` & `npkgui` Line-Wrap Handoff**: Separates once-per-paragraph analysis (`P1..I2`) from per-wrapped-line reordering (`L1..L2`), handing **monodirectional runs in logical character order** (`Direction.Ltr` or `Direction.Rtl`) to `npktext-shape` while ordering the runs themselves visually across the wrapped line.
 
 ---
@@ -77,7 +77,7 @@ npktext-bidi/
 │   ├── security/
 │   │   └── trojan_hl4.npk               # PORT-BIDI-09: CVE-2021-42574 Trojan Source detector, mixed-direction identifier flag & UAX #9 HL4 per-token segment analysis
 │   ├── api/
-│   │   └── npktext_bidi_api.npk         # Clean top-level API for npktext-shape, npkgui & nitpick-ide
+│   │   └── npktext_bidi_api.npk         # Clean top-level API for npktext-shape, npkgui & npkforge
 │   ├── seed/
 │   │   └── npktext_bidi_seed.npk           # Phase-0 executable contract & NIKOS proof harness
 │   └── bin/
@@ -102,7 +102,7 @@ npktext-bidi/
 | `PORT-BIDI-06` | `BD16` 63-Slot Per-IRS Paired Bracket Algorithm (`N0`), `N1..N2` Neutrals, and `I1..I2` Implicit Levels | `WP-10` | `src/core/{brackets_n0_n2,implicit_i1_i2}.npk` | Line reorderer (`PORT-BIDI-07`) |
 | `PORT-BIDI-07` | Paragraph Analysis Entry, Paragraph Level Runs for the Itemizer, Per-Wrapped-Line `L1` Reset, `L2` Visual Run Reordering, `L4` Mirror Metadata & `npktext-shape` Handoff | `WP-12` | `src/layout/reorder_l1_l4.npk` | `npktext-shape`, `npkgui` itemizer and line layout |
 | `PORT-BIDI-08` | Split/Dual Caret Edges, Visual Left/Right Caret Stepping, Hit-Test Resolution & Non-Contiguous Selection Spans | `WP-14` | `src/layout/caret_selection.npk` | `npkgui` text input / editor widgets |
-| `PORT-BIDI-09` | Trojan Source (`CVE-2021-42574`) Spoof Diagnostics & UAX #9 `HL4` Per-Token Segment Analysis for Source Code | `WP-16` | `src/security/trojan_hl4.npk` | `nitpick-ide` (`nitpickd`), `npkgui` code views |
+| `PORT-BIDI-09` | Trojan Source (`CVE-2021-42574`) Spoof Diagnostics & UAX #9 `HL4` Per-Token Segment Analysis for Source Code | `WP-16` | `src/security/trojan_hl4.npk` | `npkforge` (`nitpickd`), `npkgui` code views |
 
 ### 3.3 Public Surface Other Repositories Code Against (`PORT-BIDI-01`, `03`, `07`, `08`, `09`)
 
@@ -315,7 +315,7 @@ Agents MUST implement every rule below verbatim—zero shortcuts or approximate 
 | `WP-13` | `Stage 2 / Track C` | `TIER-M` | `src/layout/caret_selection.npk` (Part 1: Split Caret) | `PORT-BIDI-01, PORT-BIDI-07 -> NONE` | `caret_edges` (`(byte_offset)` -> `CaretVisual` primary/secondary edges with direction) and `caret_step_visual` over caller-supplied stops (`AT-BIDI-14`). |
 | `WP-14` | `Stage 2 / Track C` | `TIER-M` | `src/layout/caret_selection.npk` (Part 2: Selection) | `PORT-BIDI-01, PORT-BIDI-07 -> PORT-BIDI-08` | `selection_spans` (logical `[sel_lo, sel_hi)` -> disjoint visual run spans) and `caret_from_hit` (hit unit and half -> `CaretPos`; the caller owns pixels) (`AT-BIDI-14`). |
 | `WP-15` | `Stage 1 / Track D` | `TIER-M` | `src/security/trojan_hl4.npk` (Part 1: Trojan Detector), `tests/trojan_source_suite.py` | `PORT-BIDI-01..03 -> NONE` | `CVE-2021-42574` unclosed embedding/override/isolate, explicit `LRO`/`RLO`, and UTS #39 mixed-direction identifier scanner (`AT-BIDI-15`). |
-| `WP-16` | `Stage 2 / Track D` | `TIER-M` | `src/security/trojan_hl4.npk` (Part 2: HL4 Code Mode) | `PORT-BIDI-01..07 -> PORT-BIDI-09` | UAX #9 `HL4` source-code mode `analyze_code_line`: one independent segment per lexer span, laid out in token order, for `nitpick-ide` (`nitpickd`) & `npkgui` code editors (`AT-BIDI-15`). |
+| `WP-16` | `Stage 2 / Track D` | `TIER-M` | `src/security/trojan_hl4.npk` (Part 2: HL4 Code Mode) | `PORT-BIDI-01..07 -> PORT-BIDI-09` | UAX #9 `HL4` source-code mode `analyze_code_line`: one independent segment per lexer span, laid out in token order, for `npkforge` (`nitpickd`) & `npkgui` code editors (`AT-BIDI-15`). |
 | `WP-17` | `Stage 3` | `TIER-H` | `src/api/npktext_bidi_api.npk`, `src/bin/bidi_conformance_runner.npk`, `tests/verify_ucd_conformance.py`, `README.md` | `PORT-BIDI-01..09 -> NONE` | Unified public API, native `861,948`-case Unicode 18.0.0 conformance runner (it feeds `BidiTest.txt` rows as class arrays and `BidiCharacterTest.txt` rows as UTF-8), generated-vector differential, long-paragraph scaling and memory measurements, NIKOS `SAFE` signoff (`AT-BIDI-16..19`). |
 
 **Shared files and order.** Three files have two work packages each, and the second starts only after the first has landed: `src/layout/reorder_l1_l4.npk` (`WP-11`, then `WP-12`), `src/layout/caret_selection.npk` (`WP-13`, then `WP-14`), `src/security/trojan_hl4.npk` (`WP-15`, then `WP-16`). Within Track B the order is `WP-05`, `06`, `07`, `08`, `09`, `10`. Every other file has one owner.

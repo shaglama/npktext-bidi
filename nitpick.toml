@@ -1,0 +1,37 @@
+# npktext_bidi -- the manifest.
+#
+# The schema is the compiler's (nitpick meta/specs/BUILD_REFERENCE.md section 1): a key it does not list is refused by name.
+# `npkg` cannot build a library yet, so `scripts/verify_seed.sh` invokes npkc, llc, opt and ld.lld itself, with
+# `--extra-picky=no-wildx` on every compile.
+
+[project]
+name        = "npktext_bidi"
+version     = "0.1.0"
+description = "Unicode UAX #9 BiDi engine & HL4 CVE-2021-42574 Trojan-Source defense"
+authors     = ["Randy"]
+target      = "library"
+
+# `entry` is the Phase-0 seed until the first work package that lands real source replaces it: an entry must exist.
+[build]
+entry     = "src/seed/npktext_bidi_seed.npk"
+output    = "build/npktext_bidi_seed"
+opt-level = 0
+
+# The toolchain is a build input, pinned to the compiler's own pin. `triple` and `datalayout` are the compiler's strings.
+[toolchain]
+llvm          = "20.1.8"
+triple        = "x86_64-unknown-linux-gnu"
+datalayout    = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+llc-flags     = ["-O0", "-filetype=obj", "-relocation-model=static"]
+llc-opt-flags = ["-O2", "-filetype=obj", "-relocation-model=static"]
+opt-flags     = ["-O2", "-S"]
+lld-flags     = ["-static"]
+
+# EMPTY ON PURPOSE: a leaf package. It depends on Nitpick and on no other repository of this stack.
+[dependencies]
+
+# Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.
+[[test]]
+name  = "seed"
+stage = "program"
+path  = "src/seed"

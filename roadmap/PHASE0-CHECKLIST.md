@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npktext-bidi` (skeleton commit `389a115e83ab196a8a9ddfa8663b2a62d91ac71f`)
 - **Ecosystem Build Tier**: `Tier 0` (Linux-only)
-- **Scope**: `18` Work Packages | `9` Frozen Interface Ports | `18` Acceptance Gates
+- **Scope**: `18` Work Packages | `9` Frozen Interface Ports | `19` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKTEXT-BIDI-MASTER-BLUEPRINT.md`

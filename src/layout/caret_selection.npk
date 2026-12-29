@@ -113,7 +113,7 @@ func:caret_edges_body = CaretVisual(BidiSession->:s, int64:slot, int64:byte_off)
     }
 
     // Split caret: primary is the edge with the lower embedding level.
-    if (lvl_a <= lvl_b) {
+    if (lvl_a > lvl_b) {
         pass CaretVisual{ primary: edge_a, secondary: edge_b, is_split: true };
     }
     pass CaretVisual{ primary: edge_b, secondary: edge_a, is_split: true };

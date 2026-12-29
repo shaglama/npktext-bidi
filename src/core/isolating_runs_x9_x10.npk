@@ -1,0 +1,222 @@
+mod:isolating_runs_x9_x10;
+
+// WP-07 (Track B, part of PORT-BIDI-05): Zero-deletion UAX #9 X9 marking
+// (LEVEL_REMOVED = 255u8), BD7 level-run extraction, BD13 Isolating Run Sequence (IRS)
+// flat virtual index builder over caller-provided `order[]`, and sos/eos computation.
+use "../session/bidi_session.npk".*;
+
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_BN  = 9u8;
+fixed uint8:CLS_LRE = 14u8;
+fixed uint8:CLS_LRO = 15u8;
+fixed uint8:CLS_RLE = 16u8;
+fixed uint8:CLS_RLO = 17u8;
+fixed uint8:CLS_PDF = 18u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_RLI = 20u8;
+fixed uint8:CLS_FSI = 21u8;
+fixed uint8:CLS_PDI = 22u8;
+
+fixed uint8:MAX_EXPLICIT_U8 = 125u8;
+fixed uint8:LEVEL_VISITED   = 128u8;
+fixed uint8:LEVEL_MASK      = 127u8;
+fixed int64:MAX_INT32_POS   = 2147483647i64;
+
+// Cursor over the Isolating Run Sequences of a paragraph.
+// Monotonically advances `scan` from 0 to `chars.len` in O(N) total time with zero heap
+// allocation, leaving `pair[]`, `strong_l[]`, and `strong_r[]` completely free for N0.
+#[derive(Copy)]
+pub struct:IrsIter = {
+    int64:scan;
+    uint8:para_level;
+    uint8:prev_lvl;
+};
+
+// Descriptor for one BD13 Isolating Run Sequence written into `order[0..len]`.
+#[derive(Copy)]
+pub struct:IrsSpan = {
+    int64:len;          // number of indices written into order[0..len]; 0 when exhausted
+    uint8:level;        // explicit embedding level of this IRS (0..125)
+    uint8:sos;          // CLS_L (0u8) or CLS_R (1u8)
+    uint8:eos;          // CLS_L (0u8) or CLS_R (1u8)
+};
+
+// UAX #9 X9: true for RLE, LRE, RLO, LRO, PDF, and BN (based on original BidiClass).
+pub func:is_x9_removed_class = bool(uint8:orig_cls) pure never fails {
+    pass ((orig_cls == CLS_BN) || ((orig_cls >= CLS_LRE) && (orig_cls <= CLS_PDF)));
+};
+
+// UAX #9 BD3/X10: L (0u8) for even embedding level, R (1u8) for odd.
+pub func:level_dir_class = uint8(uint8:lvl) pure never fails {
+    pass (is ((lvl & 1u8) != 0u8) : CLS_R : CLS_L);
+};
+
+func:is_isolate_init_cls = bool(uint8:cls) pure never fails {
+    pass ((cls == CLS_LRI) || (cls == CLS_RLI) || (cls == CLS_FSI));
+};
+
+// UAX #9 X9 (zero deletion): marks RLE, LRE, RLO, LRO, PDF, BN as LEVEL_REMOVED (255u8)
+// in place without compacting `chars` or modifying `props`, `kind`, or UTF-8 byte `len`.
+// Normalizes surviving explicit levels into 0..125 and returns the surviving character count.
+pub func:apply_x9_mark = int64(CharSlot[]:chars) never fails {
+    int64:n = chars.len;
+    int64:visible = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:orig = chars[i].props & PROP_CLASS;
+        if (raw is_x9_removed_class(orig)) {
+            chars[i].level = LEVEL_REMOVED;
+        } else {
+            uint8:lv = chars[i].level & LEVEL_MASK;
+            if (lv > MAX_EXPLICIT_U8) { lv = MAX_EXPLICIT_U8; }
+            chars[i].level = lv;
+            visible = visible +% 1i64;
+        }
+        i = i +% 1i64;
+    }
+    pass visible;
+};
+
+pub func:irs_iter_init = IrsIter(uint8:para_level) pure never fails {
+    uint8:base_lvl = is ((para_level & 1u8) != 0u8) : 1u8 : 0u8;
+    pass IrsIter{ scan: 0i64, para_level: base_lvl, prev_lvl: base_lvl };
+};
+
+// Clears temporary LEVEL_VISITED marks from non-X9 slots of `chars`.
+// Called automatically by `irs_next` once the final sequence is emitted; callers that stop
+// iteration early must call this before reading `chars[].level`.
+pub func:irs_clear_marks = NIL(CharSlot[]:chars) never fails {
+    int64:n = chars.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:lv = chars[i].level;
+        if (lv != LEVEL_REMOVED) {
+            chars[i].level = lv & LEVEL_MASK;
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// True iff `pdi` is the first non-X9 character of a BD7 level run at `irs_level`.
+func:pdi_starts_level_run = bool(fixed CharSlot[]:chars, int64:pdi, uint8:irs_level) never fails {
+    int64:b = pdi -% 1i64;
+    while (b >= 0i64) decreases (b + 1i64) {
+        uint8:blv = chars[b].level;
+        if (blv != LEVEL_REMOVED) {
+            pass ((blv & LEVEL_MASK) != irs_level);
+        }
+        b = b -% 1i64;
+    }
+    pass true;
+};
+
+// UAX #9 X10 (BD7 + BD13): extracts the next Isolating Run Sequence from `chars[0..n]`
+// (after `apply_x9_mark`) using pre-linked isolate pairs `link[0..n]` (read-only, indexed
+// only at isolate initiators so bracket metadata in `link[]` is never disturbed).
+// Writes the sequence's original character indices into `order[0..span.len]` and returns
+// `{ len, level, sos, eos }`, or `len == 0` when exhausted. Automatically clears temporary
+// visit marks on `chars` once `it.scan` reaches `n`.
+pub func:irs_next = IrsSpan(
+    IrsIter->:it, CharSlot[]:chars, fixed int32[]:link, int32[]:order
+) never fails {
+    int64:n = chars.len;
+    uint8:para_dir = raw level_dir_class(it.para_level);
+    IrsSpan:empty = IrsSpan{ len: 0i64, level: it.para_level, sos: para_dir, eos: para_dir };
+    if ((n <= 0i64) || (n > MAX_INT32_POS) || (link.len < n) || (order.len < n)) {
+        it.scan = n;
+        pass empty;
+    }
+    int64:scan = it.scan;
+    if (scan < 0i64) { scan = 0i64; }
+    if (scan >= n) { pass empty; }
+
+    // 1. Advance `scan` to the first unvisited non-X9 character.
+    uint8:prev_lvl = it.prev_lvl;
+    while (scan < n) decreases (n - scan) {
+        uint8:lv = chars[scan].level;
+        if (lv <= MAX_EXPLICIT_U8) { break; }
+        if (lv != LEVEL_REMOVED) { prev_lvl = lv & LEVEL_MASK; }
+        scan = scan +% 1i64;
+    }
+    if (scan >= n) {
+        it.scan = n;
+        it.prev_lvl = prev_lvl;
+        drop irs_clear_marks(chars);
+        pass empty;
+    }
+
+    uint8:irs_level = chars[scan].level;
+    uint8:visited_lv = irs_level | LEVEL_VISITED;
+    uint8:max_sos = is (irs_level > prev_lvl) : irs_level : prev_lvl;
+    uint8:sos = raw level_dir_class(max_sos);
+
+    // 2. Walk the first BD7 level run and follow BD13 isolate-initiator -> PDI chains.
+    int64:out_len = 0i64;
+    int64:run_start = scan;
+    int64:first_run_end = scan +% 1i64;
+    bool:is_first = true;
+    int64:last_char = scan;
+    int64:after_run = n;
+    uint8:after_lvl = it.para_level;
+
+    while (run_start < n) decreases (n - run_start) {
+        int64:pos = run_start;
+        after_run = n;
+        after_lvl = it.para_level;
+        while (pos < n) decreases (n - pos) {
+            uint8:lv = chars[pos].level;
+            if (lv == LEVEL_REMOVED) {
+                pos = pos +% 1i64;
+            } else if (lv == irs_level) {
+                chars[pos].level = visited_lv;
+                if (out_len < n) {
+                    order[out_len] = pos =>! int32;
+                    out_len = out_len +% 1i64;
+                }
+                last_char = pos;
+                pos = pos +% 1i64;
+            } else {
+                after_run = pos;
+                after_lvl = lv & LEVEL_MASK;
+                break;
+            }
+        }
+        if (is_first) {
+            first_run_end = pos;
+            is_first = false;
+        }
+        uint8:last_orig = chars[last_char].props & PROP_CLASS;
+        if (!(raw is_isolate_init_cls(last_orig))) { break; }
+        int64:pdi = link[last_char] => int64;
+        if ((pdi <= last_char) || (pdi >= n)) { break; }
+        if ((chars[pdi].level != irs_level) || ((chars[pdi].props & PROP_CLASS) != CLS_PDI)) { break; }
+        if (!(raw pdi_starts_level_run(chars, pdi, irs_level))) { break; }
+        run_start = pdi;
+    }
+
+    // 3. Compute eos: an unmatched isolate initiator (or end of paragraph) uses para_level per X10.
+    uint8:end_orig = chars[last_char].props & PROP_CLASS;
+    uint8:next_lvl = is ((after_run >= n) || (raw is_isolate_init_cls(end_orig)))
+        : it.para_level : after_lvl;
+    uint8:max_eos = is (irs_level > next_lvl) : irs_level : next_lvl;
+    uint8:eos = raw level_dir_class(max_eos);
+
+    // 4. Advance iterator to the next unvisited non-X9 character; clear marks if finished.
+    scan = first_run_end;
+    prev_lvl = irs_level;
+    while (scan < n) decreases (n - scan) {
+        uint8:lv = chars[scan].level;
+        if (lv <= MAX_EXPLICIT_U8) { break; }
+        if (lv != LEVEL_REMOVED) { prev_lvl = lv & LEVEL_MASK; }
+        scan = scan +% 1i64;
+    }
+    it.scan = scan;
+    it.prev_lvl = prev_lvl;
+    if (scan >= n) {
+        drop irs_clear_marks(chars);
+    }
+
+    pass IrsSpan{ len: out_len, level: irs_level, sos: sos, eos: eos };
+};

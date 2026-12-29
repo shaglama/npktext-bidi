@@ -97,6 +97,11 @@ stage = "program"
 path  = "tests/wp13_caret"
 
 [[test]]
+name  = "wp14"
+stage = "program"
+path  = "tests/wp14_selection"
+
+[[test]]
 name  = "wp15"
 stage = "program"
 path  = "tests/wp15_trojan"

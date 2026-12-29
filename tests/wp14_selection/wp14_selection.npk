@@ -1,0 +1,586 @@
+// WP-14 (AT-BIDI-14 Parts c & d, closing PORT-BIDI-08): Pointer hit resolution
+// (`caret_from_hit`) and visual-order non-contiguous selection spans (`selection_spans`).
+// Arguments:
+//   none                 -> NIKOS proof harnesses + unit/error/pagination/pure-LTR tests
+//   sel in_file out_file -> 662 mixed-direction lines checking AT-BIDI-14 (c) and (d)
+mod:wp14_selection;
+
+use "../../src/session/bidi_session.npk".*;
+use "../../src/layout/caret_selection.npk".*;
+
+// NIKOS forgets the values while runtime keeps them: no square leaves 3 mod 7.
+func:veil_bytes = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((i * i) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
+    int64:v = n;
+    int64:i = lo;
+    while (i <= hi) decreases (hi - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:full_selection_steps = int32(
+    BidiSession->:s, fixed uint8[]:utf8, int64:lo, int64:hi
+) never fails {
+    Result<ParaId>:rp = analyze_paragraph(s, utf8, ParagraphDir.AutoRtl);
+    if (rp.is_error) { pass 1i32; }
+    if (s.paras.count != 1i64) { pass 21i32; }
+    if (s.paras[0i64].levels.len != 64i64) { pass 22i32; }
+    if (s.paras[0i64].classes.len != 64i64) { pass 23i32; }
+    if (s.scratch.chars.count != 64i64) { pass 24i32; }
+    if (s.scratch.link.count != 64i64) { pass 25i32; }
+    if (s.scratch.order.count != 64i64) { pass 26i32; }
+    if (s.scratch.pair.count != 64i64) { pass 27i32; }
+    if (s.scratch.strong_l.count != 64i64) { pass 28i32; }
+    if (s.scratch.strong_r.count != 64i64) { pass 29i32; }
+    ParaId:para_id = rp.value;
+
+    // 1. Empty slice on non-LTR paragraph: selection_spans returns 0.
+    Result<LineId>:rle = reorder_line(s, para_id, 0i64, 0i64);
+    if (rle.is_error) { pass 30i32; }
+    SelSpan[2]:page = [];
+    Result<int64>:re0 = selection_spans(s, rle.value, 0i64, utf8.len, 0i64, page[0i64...2i64]);
+    if (re0.is_error) { pass 31i32; }
+    if (re0.value != 0i64) { pass 32i32; }
+
+    // 2. Non-empty mixed line [lo, hi)
+    if (s.paras.count != 1i64) { pass 34i32; }
+    if (s.paras[0i64].levels.len != 64i64) { pass 35i32; }
+    if (s.paras[0i64].classes.len != 64i64) { pass 36i32; }
+    if (s.scratch.chars.count != 64i64) { pass 37i32; }
+    Result<LineId>:rl = reorder_line(s, para_id, lo, hi);
+    if (rl.is_error) { pass 3i32; }
+    if (s.paras.count != 1i64) { pass 41i32; }
+    if (s.paras[0i64].levels.len != 64i64) { pass 42i32; }
+    if (s.paras[0i64].classes.len != 64i64) { pass 43i32; }
+    if (s.scratch.chars.count != 64i64) { pass 44i32; }
+    if (s.scratch.link.count != 64i64) { pass 45i32; }
+    if (s.scratch.order.count != 64i64) { pass 46i32; }
+    if (s.scratch.pair.count != 64i64) { pass 47i32; }
+    if (s.scratch.strong_l.count != 64i64) { pass 48i32; }
+    if (s.scratch.strong_r.count != 64i64) { pass 49i32; }
+    LineId:lid = rl.value;
+
+    // Collect valid code-point stops in [lo, hi] (at most 10 stops for 8 bytes).
+    int64[10]:stops = [];
+    int64:ns = 0i64;
+    int64:p = lo;
+    while ((p <= hi) && (ns < 10i64)) decreases (hi - p + 1i64) {
+        if (raw para_boundary(s, 0i64, p)) {
+            stops[ns] = p;
+            ns = ns +% 1i64;
+        }
+        p = p +% 1i64;
+    }
+    if (ns < 3i64) { pass 50i32; }
+
+    // Exercise caret_from_hit (both halves) on every unit in [lo, hi).
+    int64:k = 0i64;
+    while ((k +% 1i64) < ns) decreases (ns - k) {
+        Result<CaretPos>:hl = caret_from_hit(s, lid, stops[k], stops[k +% 1i64], true);
+        if (hl.is_error) { pass 51i32; }
+        Result<CaretPos>:hr = caret_from_hit(s, lid, stops[k], stops[k +% 1i64], false);
+        if (hr.is_error) { pass 52i32; }
+        k = k +% 1i64;
+    }
+
+    // Exercise selection_spans with 2-item pagination over full line, sub-range, empty range, and 0-len out.
+    int64:first = 0i64;
+    int64:iters = 0i64;
+    while (iters < 10i64) decreases (10i64 - iters) {
+        Result<int64>:got = selection_spans(s, lid, lo, hi, first, page[0i64...2i64]);
+        if (got.is_error) { pass 53i32; }
+        first = first +% got.value;
+        if (got.value < 2i64) { break; }
+        iters = iters +% 1i64;
+    }
+    Result<int64>:sub = selection_spans(s, lid, stops[1i64], stops[ns -% 2i64], 0i64, page[0i64...2i64]);
+    if (sub.is_error) { pass 54i32; }
+    Result<int64>:emp = selection_spans(s, lid, lo, lo, 0i64, page[0i64...2i64]);
+    if (emp.is_error) { pass 55i32; }
+    Result<int64>:zout = selection_spans(s, lid, lo, hi, 0i64, page[0i64...0i64]);
+    if (zout.is_error) { pass 56i32; }
+
+    Result<NIL>:rel = release_paragraph(s, para_id);
+    if (rel.is_error) { pass 57i32; }
+    pass 0i32;
+};
+
+// Harness 1: proves caret_from_hit and selection_spans SAFE over mixed LTR/RTL text with
+// symbolic bytes and symbolic slice [lo, hi).
+pub func:nikos_proof_harness = int32() never fails {
+    BidiLimits:lim = BidiLimits{
+        max_para_bytes: 128i64,
+        max_scratch_bytes: 4096i64,
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s = raw session_init(lim);
+
+    // 8 bytes: "a\u05d0\u05d1bc " -> 3 visual runs, both LTR and RTL hits & paginated selection spans!
+    buffer:buf = buffer_new(8i64);
+    buf[0i64] = 97u8;                         // 'a'
+    buf[1i64] = 215u8; buf[2i64] = 144u8;     // U+05D0 Alef
+    buf[3i64] = 215u8; buf[4i64] = 145u8;     // U+05D1 Bet
+    buf[5i64] = 98u8;                         // 'b'
+    buf[6i64] = 99u8;                         // 'c'
+    buf[7i64] = 32u8;                         // ' '
+    drop veil_bytes(buf[0i64...8i64]);
+
+    int64:lo = raw veil_range(0i64, 0i64, 8i64);
+    int64:hi = raw veil_range(8i64, 0i64, 8i64);
+    if (lo < 0i64) { pass 91i32; }
+    if (lo > 8i64) { pass 92i32; }
+    if (hi < lo) { pass 93i32; }
+    if (hi > 8i64) { pass 94i32; }
+    int32:rc = raw full_selection_steps(@s, buf[0i64...8i64], lo, hi);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+// Harness 2: proves pure-LTR caret_from_hit and selection_spans keep O(1) memory (0 scratch/retained).
+pub func:nikos_pure_selection = int32() never fails {
+    BidiLimits:lim = BidiLimits{
+        max_para_bytes: 64i64,
+        max_scratch_bytes: 4096i64,
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s = raw session_init(lim);
+    Result<ParaId>:rp = para_open_ltr(@s, 4i64);
+    if (rp.is_error) { pass 1i32; }
+    Result<LineId>:rl = reorder_line(@s, rp.value, 0i64, 4i64);
+    if (rl.is_error) { pass 2i32; }
+
+    Result<CaretPos>:hl = caret_from_hit(@s, rl.value, 1i64, 3i64, true);
+    if (hl.is_error) { pass 3i32; }
+    if ((hl.value.byte_off != 1i64) || (hl.value.affinity != CaretAffinity.Downstream)) { pass 4i32; }
+    Result<CaretPos>:hr = caret_from_hit(@s, rl.value, 1i64, 3i64, false);
+    if (hr.is_error) { pass 5i32; }
+    if ((hr.value.byte_off != 3i64) || (hr.value.affinity != CaretAffinity.Upstream)) { pass 6i32; }
+
+    SelSpan[2]:out = [];
+    Result<int64>:s0 = selection_spans(@s, rl.value, 1i64, 3i64, 0i64, out[0i64...2i64]);
+    if (s0.is_error) { pass 7i32; }
+    if (s0.value != 1i64) { pass 8i32; }
+    Result<int64>:s1 = selection_spans(@s, rl.value, 1i64, 3i64, 1i64, out[0i64...2i64]);
+    if (s1.is_error) { pass 9i32; }
+    if (s1.value != 0i64) { pass 10i32; }
+    if ((s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 11i32; }
+
+    Result<NIL>:rel = release_paragraph(@s, rp.value);
+    if (rel.is_error) { pass 12i32; }
+    pass 0i32;
+};
+
+func:test_unit = int32() never fails {
+    BidiSession:s = raw session_init(BIDI_DEFAULT_LIMITS);
+
+    // 1. Pure-LTR paragraph: O(1) memory, hit-test, selection, empty line, stale handles.
+    buffer:asc = buffer_new(4i64);
+    asc[0i64] = 97u8; asc[1i64] = 98u8; asc[2i64] = 99u8; asc[3i64] = 100u8;
+    Result<ParaId>:rp0 = analyze_paragraph(@s, asc[0i64...4i64], ParagraphDir.AutoLtr);
+    if (rp0.is_error) { pass 20i32; }
+
+    Result<LineId>:rl_emp = reorder_line(@s, rp0.value, 2i64, 2i64);
+    if (rl_emp.is_error) { pass 21i32; }
+    SelSpan[4]:spans = [];
+    // Empty line -> 0 spans even for non-empty paragraph selection; caret_from_hit rejects empty unit.
+    Result<int64>:se_emp = selection_spans(@s, rl_emp.value, 0i64, 4i64, 0i64, spans[0i64...4i64]);
+    if (se_emp.is_error) { pass 22i32; }
+    if (se_emp.value != 0i64) { pass 22i32; }
+    Result<CaretPos>:hit_emp = caret_from_hit(@s, rl_emp.value, 2i64, 2i64, true);
+    if (!hit_emp.is_error) { pass 23i32; }
+
+    Result<LineId>:rl0 = reorder_line(@s, rp0.value, 0i64, 4i64);
+    if (rl0.is_error) { pass 24i32; }
+    // Stale LineId rejected by both caret_from_hit and selection_spans
+    Result<CaretPos>:hit_st = caret_from_hit(@s, rl_emp.value, 0i64, 1i64, true);
+    if (!hit_st.is_error) { pass 25i32; }
+    Result<int64>:sel_st = selection_spans(@s, rl_emp.value, 0i64, 4i64, 0i64, spans[0i64...4i64]);
+    if (!sel_st.is_error) { pass 26i32; }
+
+    // Pure-LTR hit-test & selection
+    Result<CaretPos>:hl0 = caret_from_hit(@s, rl0.value, 1i64, 2i64, true);
+    if (hl0.is_error) { pass 27i32; }
+    Result<CaretPos>:hr0 = caret_from_hit(@s, rl0.value, 1i64, 2i64, false);
+    if (hr0.is_error) { pass 27i32; }
+    if ((hl0.value.byte_off != 1i64) || (hl0.value.affinity != CaretAffinity.Downstream)) { pass 27i32; }
+    if ((hr0.value.byte_off != 2i64) || (hr0.value.affinity != CaretAffinity.Upstream)) { pass 28i32; }
+    Result<int64>:sp0 = selection_spans(@s, rl0.value, 1i64, 3i64, 0i64, spans[0i64...4i64]);
+    if (sp0.is_error) { pass 29i32; }
+    if (sp0.value != 1i64) { pass 29i32; }
+    if ((spans[0i64].run_idx != 0i32) || (spans[0i64].byte_lo != 1i64) || (spans[0i64].byte_hi != 3i64)) {
+        pass 30i32;
+    }
+    Result<int64>:sp0_empty = selection_spans(@s, rl0.value, 2i64, 2i64, 0i64, spans[0i64...4i64]);
+    if (sp0_empty.is_error) { pass 31i32; }
+    if (sp0_empty.value != 0i64) { pass 31i32; }
+    Result<int64>:sp0_zout = selection_spans(@s, rl0.value, 0i64, 4i64, 0i64, spans[0i64...0i64]);
+    if (sp0_zout.is_error) { pass 32i32; }
+    if (sp0_zout.value != 0i64) { pass 32i32; }
+    if ((s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 33i32; }
+    Result<NIL>:rrel0 = release_paragraph(@s, rp0.value);
+    if (rrel0.is_error) { pass 34i32; }
+
+    // 2. Non-contiguous visual selection + pagination: "ab \u05d0 123 \u05d1 cd" (15 bytes, FixedLtr)
+    // Logical bytes: "ab "[0..3), "\u05d0 "[3..6), "123"[6..9), " \u05d1"[9..12), " cd"[12..15)
+    // Levels: L(0):"ab ", R(1):"\u05d0 ", EN(2):"123", R(1):" \u05d1", L(0):" cd"
+    // Visual runs (L2): 0:"ab "[0..3), 1:" \u05d1"[9..12), 2:"123"[6..9), 3:"\u05d0 "[3..6), 4:" cd"[12..15)
+    buffer:mix = buffer_new(15i64);
+    mix[0i64] = 97u8; mix[1i64] = 98u8; mix[2i64] = 32u8;               // "ab "
+    mix[3i64] = 215u8; mix[4i64] = 144u8; mix[5i64] = 32u8;             // "\u05d0 "
+    mix[6i64] = 49u8; mix[7i64] = 50u8; mix[8i64] = 51u8;               // "123"
+    mix[9i64] = 32u8; mix[10i64] = 215u8; mix[11i64] = 145u8;           // " \u05d1"
+    mix[12i64] = 32u8; mix[13i64] = 99u8; mix[14i64] = 100u8;           // " cd"
+    Result<ParaId>:rp1 = analyze_paragraph(@s, mix[0i64...15i64], ParagraphDir.FixedLtr);
+    if (rp1.is_error) { pass 35i32; }
+    Result<LineId>:rl1 = reorder_line(@s, rp1.value, 0i64, 15i64);
+    if (rl1.is_error) { pass 36i32; }
+
+    // Logical selection [1, 8) ("b \u05d0 12") -> non-contiguous visual runs 0 [1,3), 2 [6,8), 3 [3,6)!
+    SelSpan[8]:full_sp = [];
+    Result<int64>:nfull = selection_spans(@s, rl1.value, 1i64, 8i64, 0i64, full_sp[0i64...8i64]);
+    if (nfull.is_error) { pass 37i32; }
+    if (nfull.value != 3i64) { pass 37i32; }
+    if ((full_sp[0i64].run_idx != 0i32) || (full_sp[0i64].byte_lo != 1i64) || (full_sp[0i64].byte_hi != 3i64)) { pass 38i32; }
+    if ((full_sp[1i64].run_idx != 2i32) || (full_sp[1i64].byte_lo != 6i64) || (full_sp[1i64].byte_hi != 8i64)) { pass 39i32; }
+    if ((full_sp[2i64].run_idx != 3i32) || (full_sp[2i64].byte_lo != 3i64) || (full_sp[2i64].byte_hi != 6i64)) { pass 40i32; }
+
+    // Verify 1-at-a-time pagination matches full result exactly (including trailing 0 at first=3)
+    SelSpan[1]:one = [];
+    int64:idx = 0i64;
+    while (idx < 3i64) decreases (3i64 - idx) {
+        Result<int64>:np = selection_spans(@s, rl1.value, 1i64, 8i64, idx, one[0i64...1i64]);
+        if (np.is_error) { pass 41i32; }
+        if (np.value != 1i64) { pass 41i32; }
+        if ((one[0i64].run_idx != full_sp[idx].run_idx)
+            || (one[0i64].byte_lo != full_sp[idx].byte_lo)
+            || (one[0i64].byte_hi != full_sp[idx].byte_hi)) {
+            pass 42i32;
+        }
+        idx = idx + 1i64;
+    }
+    Result<int64>:end_p = selection_spans(@s, rl1.value, 1i64, 8i64, 3i64, one[0i64...1i64]);
+    if (end_p.is_error) { pass 43i32; }
+    if (end_p.value != 0i64) { pass 43i32; }
+
+    // 3. Error contracts on caret_from_hit & selection_spans
+    Result<CaretPos>:eh1 = caret_from_hit(@s, rl1.value, -1i64, 1i64, true);
+    if (!eh1.is_error) { pass 44i32; }
+    Result<CaretPos>:eh2 = caret_from_hit(@s, rl1.value, 14i64, 16i64, true);
+    if (!eh2.is_error) { pass 45i32; }
+    Result<CaretPos>:eh3 = caret_from_hit(@s, rl1.value, 3i64, 3i64, true);   // empty unit
+    if (!eh3.is_error) { pass 46i32; }
+    Result<CaretPos>:eh4 = caret_from_hit(@s, rl1.value, 5i64, 3i64, true);   // lo > hi
+    if (!eh4.is_error) { pass 47i32; }
+    Result<CaretPos>:eh5 = caret_from_hit(@s, rl1.value, 4i64, 5i64, true);   // mid-Alef lo
+    if (!eh5.is_error) { pass 48i32; }
+    Result<CaretPos>:eh6 = caret_from_hit(@s, rl1.value, 3i64, 4i64, true);   // mid-Alef hi
+    if (!eh6.is_error) { pass 49i32; }
+
+    Result<int64>:es1 = selection_spans(@s, rl1.value, -1i64, 3i64, 0i64, spans[0i64...4i64]);
+    if (!es1.is_error) { pass 50i32; }
+    Result<int64>:es2 = selection_spans(@s, rl1.value, 0i64, 16i64, 0i64, spans[0i64...4i64]);
+    if (!es2.is_error) { pass 51i32; }
+    Result<int64>:es3 = selection_spans(@s, rl1.value, 5i64, 3i64, 0i64, spans[0i64...4i64]);
+    if (!es3.is_error) { pass 52i32; }
+    Result<int64>:es4 = selection_spans(@s, rl1.value, 4i64, 6i64, 0i64, spans[0i64...4i64]); // mid-Alef
+    if (!es4.is_error) { pass 53i32; }
+    Result<int64>:es5 = selection_spans(@s, rl1.value, 3i64, 4i64, 0i64, spans[0i64...4i64]); // mid-Alef
+    if (!es5.is_error) { pass 54i32; }
+    Result<int64>:es6 = selection_spans(@s, rl1.value, 0i64, 15i64, -1i64, spans[0i64...4i64]);
+    if (!es6.is_error) { pass 55i32; }
+    Result<int64>:es7 = selection_spans(@s, rl1.value, 0i64, 15i64, 6i64, spans[0i64...4i64]); // > runs(5)
+    if (!es7.is_error) { pass 56i32; }
+
+    // 4. Multi-line selection clipping: wrap [0, 6) ("ab \u05d0 ") and [6, 15) ("123 \u05d1 cd")
+    // Under L1, trailing space [5..6) resets to level 0 -> 3 runs: "ab "[0..3), "\u05d0"[3..5), " "[5..6)
+    Result<LineId>:rl_top = reorder_line(@s, rp1.value, 0i64, 6i64);
+    if (rl_top.is_error) { pass 57i32; }
+    // Selection [2, 12) clips to [2, 6) on top line: run 0 [2..3), run 1 [3..5), run 2 [5..6)
+    Result<int64>:st_top = selection_spans(@s, rl_top.value, 2i64, 12i64, 0i64, spans[0i64...4i64]);
+    if (st_top.is_error) { pass 58i32; }
+    if (st_top.value != 3i64) { pass 58i32; }
+    if ((spans[0i64].run_idx != 0i32) || (spans[0i64].byte_lo != 2i64) || (spans[0i64].byte_hi != 3i64)
+        || (spans[1i64].run_idx != 1i32) || (spans[1i64].byte_lo != 3i64) || (spans[1i64].byte_hi != 5i64)
+        || (spans[2i64].run_idx != 2i32) || (spans[2i64].byte_lo != 5i64) || (spans[2i64].byte_hi != 6i64)) {
+        pass 59i32;
+    }
+    // Disjoint selection [9, 15) on top line [0, 6) -> 0 spans!
+    Result<int64>:st_disj = selection_spans(@s, rl_top.value, 9i64, 15i64, 0i64, spans[0i64...4i64]);
+    if (st_disj.is_error) { pass 60i32; }
+    if (st_disj.value != 0i64) { pass 60i32; }
+    // caret_from_hit rejects units outside the wrapped line [0, 6)
+    Result<CaretPos>:eh_out = caret_from_hit(@s, rl_top.value, 6i64, 9i64, true);
+    if (!eh_out.is_error) { pass 61i32; }
+
+    // 5. Multi-codepoint grapheme hit-test: "\u05d0\u0301" (RTL [0, 4)) and "a\u0301" (LTR [5, 8))
+    buffer:gr = buffer_new(8i64);
+    gr[0i64] = 215u8; gr[1i64] = 144u8; gr[2i64] = 204u8; gr[3i64] = 129u8; // "\u05d0\u0301"
+    gr[4i64] = 32u8;                                                        // ' '
+    gr[5i64] = 97u8; gr[6i64] = 204u8; gr[7i64] = 129u8;                    // "a\u0301"
+    Result<ParaId>:rp2 = analyze_paragraph(@s, gr[0i64...8i64], ParagraphDir.AutoRtl);
+    if (rp2.is_error) { pass 62i32; }
+    Result<LineId>:rl2 = reorder_line(@s, rp2.value, 0i64, 8i64);
+    if (rl2.is_error) { pass 63i32; }
+    Result<CaretPos>:gr_rtl_l = caret_from_hit(@s, rl2.value, 0i64, 4i64, true);
+    if (gr_rtl_l.is_error) { pass 64i32; }
+    Result<CaretPos>:gr_rtl_r = caret_from_hit(@s, rl2.value, 0i64, 4i64, false);
+    if (gr_rtl_r.is_error) { pass 64i32; }
+    Result<CaretPos>:gr_ltr_l = caret_from_hit(@s, rl2.value, 5i64, 8i64, true);
+    if (gr_ltr_l.is_error) { pass 64i32; }
+    Result<CaretPos>:gr_ltr_r = caret_from_hit(@s, rl2.value, 5i64, 8i64, false);
+    if (gr_ltr_r.is_error) { pass 64i32; }
+    if ((gr_rtl_l.value.byte_off != 4i64) || (gr_rtl_l.value.affinity != CaretAffinity.Upstream)) { pass 65i32; }
+    if ((gr_rtl_r.value.byte_off != 0i64) || (gr_rtl_r.value.affinity != CaretAffinity.Downstream)) { pass 66i32; }
+    if ((gr_ltr_l.value.byte_off != 5i64) || (gr_ltr_l.value.affinity != CaretAffinity.Downstream)) { pass 67i32; }
+    if ((gr_ltr_r.value.byte_off != 8i64) || (gr_ltr_r.value.affinity != CaretAffinity.Upstream)) { pass 68i32; }
+
+    Result<NIL>:rrel2 = release_paragraph(@s, rp2.value);
+    if (rrel2.is_error) { pass 69i32; }
+    Result<NIL>:rrel1 = release_paragraph(@s, rp1.value);
+    if (rrel1.is_error) { pass 70i32; }
+    pass 0i32;
+};
+
+// --- Batch runner for AT-BIDI-14 Parts (c) & (d) ---
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    fixed uint8[]:raw_bytes = string_bytes(rd.value);
+    buffer:b = buffer_new(raw_bytes.len);
+    int64:i = 0i64;
+    while (i < raw_bytes.len) decreases (raw_bytes.len - i) {
+        b[i] = raw_bytes[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:get_u32_le = int64(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => int64)
+       | ((src[at + 1i64] => int64) << 8i64)
+       | ((src[at + 2i64] => int64) << 16i64)
+       | ((src[at + 3i64] => int64) << 24i64);
+};
+
+func:append_u32 = NIL(List<uint8>->:out, uint32:v) never fails {
+    drop list_push(out, (v & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 8u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 16u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 24u32) & 255u32) =>! uint8);
+    pass NIL;
+};
+
+func:append_edge = NIL(List<uint8>->:out, CaretEdge:e) never fails {
+    uint8:kd = is (e.kind == EdgeKind.InRun) : 0u8 : (is (e.kind == EdgeKind.LineStart) : 1u8 : 2u8);
+    drop list_push(out, kd);
+    drop append_u32(out, e.run_idx =>! uint32);
+    drop append_u32(out, e.byte_off =>! uint32);
+    drop list_push(out, is (e.dir == RunDir.Rtl) : 1u8 : 0u8);
+    pass NIL;
+};
+
+func:save_list = int32(cstring:path, List<uint8>->:out) never fails {
+    buffer:b = buffer_new(is (out.count > 0i64) : out.count : 1i64);
+    int64:i = 0i64;
+    while (i < out.count) decreases (out.count - i) {
+        b[i] = (<-out)[i];
+        i = i + 1i64;
+    }
+    fixed uint8[]:v = b[0i64...out.count];
+    Result<NIL>:wr = write_file(path, string_from_bytes(v.ptr, v.len));
+    pass (is (wr.is_error) : 82i32 : 0i32);
+};
+
+// Mode "sel": runs caret_from_hit + caret_edges for EVERY unit and BOTH halves, and
+// selection_spans (cross-checked between page size 2 and full buffer 256!) for EVERY query.
+// Input:  u32 count, count * (u8 dm, u32 blen, blen utf8, u32 lo, u32 hi,
+//                             u32 nstops, nstops * u32 stop,
+//                             u32 nqueries, nqueries * (u32 qlo, u32 qhi)).
+// Output: count * (u32 nruns, nruns * (u32 bs, u32 be, u8 lvl, u8 dir),
+//                  (nstops - 1) * 2 * (u32 off, u8 aff, edge primary, edge secondary, u8 is_split),
+//                  nqueries * (u32 nspans, nspans * (i32 run_idx, u32 slo, u32 shi))).
+func:run_sel = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 71i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw get_u32_le(blob, 0i64);
+    int64:at = 4i64;
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    List<uint8>:out = raw list_init::<uint8>(131072i64);
+    BidiRun[256]:runs = [];
+    int64[256]:stops = [];
+    SelSpan[256]:full_buf = [];
+    SelSpan[256]:paged_buf = [];
+    SelSpan[2]:page2 = [];
+
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        uint8:dm = blob[at];
+        int64:blen = raw get_u32_le(blob, at + 1i64);
+        at = at + 5i64;
+        fixed uint8[]:utf8 = blob[at...(at + blen)];
+        at = at + blen;
+        int64:lo = raw get_u32_le(blob, at);
+        int64:hi = raw get_u32_le(blob, at + 4i64);
+        int64:nstops = raw get_u32_le(blob, at + 8i64);
+        at = at + 12i64;
+        if ((nstops <= 0i64) || (nstops > 256i64)) { pass 72i32; }
+        int64:si = 0i64;
+        while (si < nstops) decreases (nstops - si) {
+            stops[si] = raw get_u32_le(blob, at);
+            at = at + 4i64;
+            si = si + 1i64;
+        }
+        int64:nqueries = raw get_u32_le(blob, at);
+        at = at + 4i64;
+
+        ParagraphDir:pdir = is (dm == 0u8) : ParagraphDir.AutoLtr
+            : (is (dm == 1u8) : ParagraphDir.AutoRtl
+            : (is (dm == 2u8) : ParagraphDir.FixedLtr : ParagraphDir.FixedRtl));
+        Result<ParaId>:rp = analyze_paragraph(@sess, utf8, pdir);
+        if (rp.is_error) { pass 73i32; }
+        ParaId:para_id = rp.value;
+
+        Result<LineId>:rl = reorder_line(@sess, para_id, lo, hi);
+        if (rl.is_error) { pass 74i32; }
+        LineId:lid = rl.value;
+
+        Result<int64>:rn = line_runs(@sess, lid, 0i64, runs[0i64...256i64]);
+        if (rn.is_error) { pass 75i32; }
+        int64:nruns = rn.value;
+        drop append_u32(@out, nruns =>! uint32);
+        int64:r = 0i64;
+        while (r < nruns) decreases (nruns - r) {
+            drop append_u32(@out, runs[r].byte_start =>! uint32);
+            drop append_u32(@out, runs[r].byte_end =>! uint32);
+            drop list_push(@out, runs[r].level);
+            drop list_push(@out, is (runs[r].dir == RunDir.Rtl) : 1u8 : 0u8);
+            r = r + 1i64;
+        }
+
+        // AT-BIDI-14(c): caret_from_hit + caret_edges for EVERY unit and BOTH halves
+        int64:u = 0i64;
+        int64:nunits = nstops - 1i64;
+        while (u < nunits) decreases (nunits - u) {
+            int64:ulo = stops[u];
+            int64:uhi = stops[u + 1i64];
+            int64:h = 0i64;
+            while (h < 2i64) decreases (2i64 - h) {
+                bool:left_half = (h == 0i64);
+                Result<CaretPos>:hp = caret_from_hit(@sess, lid, ulo, uhi, left_half);
+                if (hp.is_error) { pass 76i32; }
+                Result<CaretVisual>:cv = caret_edges(@sess, lid, hp.value.byte_off);
+                if (cv.is_error) { pass 77i32; }
+                drop append_u32(@out, hp.value.byte_off =>! uint32);
+                drop list_push(@out, is (hp.value.affinity == CaretAffinity.Upstream) : 0u8 : 1u8);
+                drop append_edge(@out, cv.value.primary);
+                drop append_edge(@out, cv.value.secondary);
+                drop list_push(@out, is (cv.value.is_split) : 1u8 : 0u8);
+                h = h + 1i64;
+            }
+            u = u + 1i64;
+        }
+
+        // AT-BIDI-14(d): selection_spans for every query, asserting 2-item pagination == full buffer
+        int64:q = 0i64;
+        while (q < nqueries) decreases (nqueries - q) {
+            int64:qlo = raw get_u32_le(blob, at);
+            int64:qhi = raw get_u32_le(blob, at + 4i64);
+            at = at + 8i64;
+
+            Result<int64>:rf = selection_spans(@sess, lid, qlo, qhi, 0i64, full_buf[0i64...256i64]);
+            if (rf.is_error) { pass 78i32; }
+            int64:nf = rf.value;
+
+            int64:np = 0i64;
+            int64:guard = 0i64;
+            while (guard < 258i64) decreases (258i64 - guard) {
+                Result<int64>:rp2 = selection_spans(@sess, lid, qlo, qhi, np, page2[0i64...2i64]);
+                if (rp2.is_error) { pass 79i32; }
+                int64:got = rp2.value;
+                int64:j = 0i64;
+                while (j < got) decreases (got - j) {
+                    if (np >= 256i64) { pass 80i32; }
+                    paged_buf[np] = page2[j];
+                    np = np + 1i64;
+                    j = j + 1i64;
+                }
+                if (got < 2i64) { break; }
+                guard = guard + 1i64;
+            }
+            if (np != nf) { pass 81i32; }
+            int64:k = 0i64;
+            while (k < nf) decreases (nf - k) {
+                if ((paged_buf[k].run_idx != full_buf[k].run_idx)
+                    || (paged_buf[k].byte_lo != full_buf[k].byte_lo)
+                    || (paged_buf[k].byte_hi != full_buf[k].byte_hi)) {
+                    pass 83i32;
+                }
+                k = k + 1i64;
+            }
+
+            drop append_u32(@out, nf =>! uint32);
+            k = 0i64;
+            while (k < nf) decreases (nf - k) {
+                drop append_u32(@out, full_buf[k].run_idx =>! uint32);
+                drop append_u32(@out, full_buf[k].byte_lo =>! uint32);
+                drop append_u32(@out, full_buf[k].byte_hi =>! uint32);
+                k = k + 1i64;
+            }
+            q = q + 1i64;
+        }
+
+        Result<NIL>:rrel = release_paragraph(@sess, para_id);
+        if (rrel.is_error) { pass 84i32; }
+        c = c + 1i64;
+    }
+    pass (raw save_list(out_path, @out));
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 4i64) {
+        if (argv[1i64].ptr[0i64] == 115u8) { exit (raw run_sel(argv[2i64], argv[3i64])); }
+    }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw nikos_pure_selection();
+    if (rc != 0i32) { exit rc; }
+    exit (raw test_unit());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (BidiParaTooLong)   { exit 1i32; },
+        (BidiNoSlot)        { exit 1i32; },
+        (BidiStaleHandle)   { exit 1i32; },
+        (BidiBadRange)      { exit 1i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

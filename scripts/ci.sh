@@ -24,7 +24,7 @@ run_step() {
     "$@"
 }
 
-TOTAL=17
+TOTAL=18
 if (( has_nikos )); then
     run_step 1 "$TOTAL" "Phase-0 seed (AT-BIDI-01, AT-BIDI-03)" bash scripts/verify_seed.sh --require-nikos
 else
@@ -44,12 +44,13 @@ run_step 12 "$TOTAL" "WP-10 I1-I2 & driver (AT-BIDI-11)"      python3 -B tests/w
 run_step 13 "$TOTAL" "WP-11 L1/L2 wrapped lines (AT-BIDI-12)" python3 -B tests/wp11_l1_l2/wp11_l1_l2.py
 run_step 14 "$TOTAL" "WP-12 line_runs & L4 mirrors (AT-BIDI-13)" python3 -B tests/wp12_runs_l4/wp12_runs_l4.py
 run_step 15 "$TOTAL" "WP-13 split caret & visual step (AT-BIDI-14 a,b)" python3 -B tests/wp13_caret/wp13_caret.py
-run_step 16 "$TOTAL" "WP-15 Trojan Source suite (AT-BIDI-15 Part 1)" python3 -B tests/trojan_source_suite.py
+run_step 16 "$TOTAL" "WP-14 hit-test & selection spans (AT-BIDI-14 c,d)" python3 -B tests/wp14_selection/wp14_selection.py
+run_step 17 "$TOTAL" "WP-15 Trojan Source suite (AT-BIDI-15 Part 1)" python3 -B tests/trojan_source_suite.py
 
 if (( has_nikos )); then
-    run_step 17 "$TOTAL" "NIKOS gate controls (53 faults + all programs)" python3 -B tests/nikos_gate.py
+    run_step 18 "$TOTAL" "NIKOS gate controls (53 faults + all programs)" python3 -B tests/nikos_gate.py
     echo "[ci] $TOTAL/$TOTAL GATES GREEN"
 else
-    echo "=== [17/$TOTAL] NIKOS gate controls: SKIPPED (NPKTEXT_BIDI_ALLOW_NO_NIKOS=1) ==="
-    echo "[ci] 16/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
+    echo "=== [18/$TOTAL] NIKOS gate controls: SKIPPED (NPKTEXT_BIDI_ALLOW_NO_NIKOS=1) ==="
+    echo "[ci] 17/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
 fi

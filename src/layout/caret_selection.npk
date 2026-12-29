@@ -1,8 +1,8 @@
 mod:caret_selection;
 
-// WP-13 (Track C, Part 1 of PORT-BIDI-08): Split/dual caret geometry (`caret_edges`) and
-// visual caret stepping (`caret_step_visual`) over caller-supplied caret stops.
-// WP-14 extends this file with Part 2 (`selection_spans` and `caret_from_hit`).
+// WP-13 & WP-14 (Track C, PORT-BIDI-08): Split/dual caret geometry (`caret_edges`),
+// visual caret stepping (`caret_step_visual`), pointer hit resolution (`caret_from_hit`),
+// and visual-order non-contiguous selection spans (`selection_spans`).
 pub use "./reorder_l1_l4.npk".*;
 use "../session/bidi_session.npk".*;
 
@@ -313,4 +313,91 @@ pub func:caret_step_visual = CaretPos(
     if (pos_k < 0i64) { fail BidiBadRange; }
 
     pass (raw caret_step_visual_body(s, slot, pos, to_right, stops, n, pos_k));
+};
+
+// --- WP-14 (Track C, Part 2 of PORT-BIDI-08): Hit-test resolution & visual selection spans ---
+
+func:caret_from_hit_body = CaretPos(
+    BidiSession->:s, int64:slot, int64:unit_lo, int64:unit_hi, bool:in_left_half
+) never fails {
+    // Pure-LTR O(1) fast path: level is 0 (even), so left half is leading (unit_lo, Downstream).
+    if ((slot >= 0i64) && (slot < s.paras.count) && ((s.paras[slot].flags & PARA_PURE_LTR) != 0u32)) {
+        if (in_left_half) {
+            pass CaretPos{ byte_off: unit_lo, affinity: CaretAffinity.Downstream };
+        }
+        pass CaretPos{ byte_off: unit_hi, affinity: CaretAffinity.Upstream };
+    }
+
+    int64:r = raw find_run_starting_at(s, unit_lo);
+    bool:odd = false;
+    if (r >= 0i64) {
+        BidiRun:br = raw line_run_at(s, r);
+        odd = (br.level & 1u8) != 0u8;
+    }
+    bool:on_leading = (in_left_half && (!odd)) || ((!in_left_half) && odd);
+    if (on_leading) {
+        pass CaretPos{ byte_off: unit_lo, affinity: CaretAffinity.Downstream };
+    }
+    pass CaretPos{ byte_off: unit_hi, affinity: CaretAffinity.Upstream };
+};
+
+// PORT-BIDI-08 public entry: resolves a hit on cluster/grapheme `[unit_lo, unit_hi)` and its
+// visual half (`in_left_half`) to a `CaretPos` whose affinity keeps the caret on the clicked
+// side even across direction boundaries and soft wraps. The caller owns pixels.
+pub func:caret_from_hit = CaretPos(
+    BidiSession->:s, LineId:id, int64:unit_lo, int64:unit_hi, bool:in_left_half
+) {
+    relay line_check(s, id);
+    int64:slot = s.line.para;
+    if ((unit_lo < s.line.byte_lo) || (unit_hi > s.line.byte_hi)
+        || (unit_lo >= unit_hi)
+        || (!(raw para_boundary(s, slot, unit_lo)))
+        || (!(raw para_boundary(s, slot, unit_hi)))) {
+        fail BidiBadRange;
+    }
+    pass (raw caret_from_hit_body(s, slot, unit_lo, unit_hi, in_left_half));
+};
+
+func:selection_spans_body = int64(
+    BidiSession->:s, int64:sel_lo, int64:sel_hi, int64:first, SelSpan[]:out
+) never fails {
+    int64:runs = s.line.runs;
+    if ((sel_lo >= sel_hi) || (runs <= 0i64) || (first < 0i64) || (first >= runs) || (out.len <= 0i64)) {
+        pass 0i64;
+    }
+
+    int64:matched = 0i64;
+    int64:written = 0i64;
+    int64:r = 0i64;
+    while ((r < runs) && (written < out.len)) decreases (runs - r) {
+        BidiRun:br = raw line_run_at(s, r);
+        int64:lo = is (sel_lo > br.byte_start) : sel_lo : br.byte_start;
+        int64:hi = is (sel_hi < br.byte_end) : sel_hi : br.byte_end;
+        if (lo < hi) {
+            if (matched >= first) {
+                out[written] = SelSpan{ run_idx: r =>! int32, byte_lo: lo, byte_hi: hi };
+                written = written +% 1i64;
+            }
+            matched = matched +% 1i64;
+        }
+        r = r +% 1i64;
+    }
+    pass written;
+};
+
+// PORT-BIDI-08 public entry: intersects logical selection `[sel_lo, sel_hi)` with each visual
+// run of line `id` and writes up to `out.len` non-empty `SelSpan`s in visual left-to-right
+// order starting at matching-span index `first`. Returns how many spans were written (`< out.len`
+// signals end). Accepts any valid paragraph code-point range so multi-line selections clip cleanly.
+pub func:selection_spans = int64(
+    BidiSession->:s, LineId:id, int64:sel_lo, int64:sel_hi, int64:first, SelSpan[]:out
+) {
+    relay line_check(s, id);
+    int64:slot = s.line.para;
+    if ((sel_lo > sel_hi) || (first < 0i64) || (first > s.line.runs)
+        || (!(raw para_boundary(s, slot, sel_lo)))
+        || (!(raw para_boundary(s, slot, sel_hi)))) {
+        fail BidiBadRange;
+    }
+    pass (raw selection_spans_body(s, sel_lo, sel_hi, first, out));
 };

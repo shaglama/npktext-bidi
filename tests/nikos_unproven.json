@@ -53,6 +53,12 @@
     ],
     "unproven": {}
   },
+  "wp14_selection": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
+  },
   "wp15_trojan": {
     "domains": [
       "interval"

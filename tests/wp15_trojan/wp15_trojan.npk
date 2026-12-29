@@ -1,0 +1,330 @@
+// WP-15 (Part 1 of PORT-BIDI-09, AT-BIDI-15): CVE-2021-42574 Trojan Source &
+// mixed-direction identifier auditor test harness and batch runner.
+// Arguments:
+//   none                   -> NIKOS proof harness + self-contained unit tests
+//   batch in_file out_file -> run audit_trojan_source on batch of (utf8, spans, from_byte, out_cap)
+mod:wp15_trojan;
+
+use "../../src/session/bidi_session.npk".*;
+use "../../src/security/trojan_hl4.npk".*;
+
+fixed int64:ROOM = 40i64;
+fixed uint32:CP_LRE = 8234u32;   // U+202A
+fixed uint32:CP_RLE = 8235u32;   // U+202B
+fixed uint32:CP_PDF = 8236u32;   // U+202C
+fixed uint32:CP_LRO = 8237u32;   // U+202D
+fixed uint32:CP_RLO = 8238u32;   // U+202E
+fixed uint32:CP_LRI = 8294u32;   // U+2066
+fixed uint32:CP_RLI = 8295u32;   // U+2067
+fixed uint32:CP_FSI = 8296u32;   // U+2068
+fixed uint32:CP_PDI = 8297u32;   // U+2069
+fixed uint32:CP_ALEF = 1488u32;  // U+05D0
+
+func:filled<T: Copy> = List<T>(int64:n, T:value) never fails {
+    List<T>:l = raw list_init::<T>(n);
+    while (l.count < n) decreases (n - l.count) { drop list_push(@l, value); }
+    pass l;
+};
+
+// NIKOS forgets the values while runtime keeps them: no square leaves 3 mod 7.
+func:veil_bytes = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((i * i) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
+    int64:v = n;
+    int64:i = lo;
+    while (i <= hi) decreases (hi - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:kind_of_u8 = SyntaxKind(uint8:k) pure never fails {
+    if (k == 1u8) { pass SyntaxKind.Identifier; }
+    if (k == 2u8) { pass SyntaxKind.Punctuation; }
+    if (k == 3u8) { pass SyntaxKind.StringContent; }
+    if (k == 4u8) { pass SyntaxKind.CommentContent; }
+    pass SyntaxKind.Other;
+};
+
+// Covers every function and every memory access in src/security/trojan_hl4.npk
+// with unknown UTF-8 bytes, unknown length, unknown spans, and unknown from_byte.
+pub func:nikos_proof_harness = int32() never fails {
+    buffer:buf = buffer_new(ROOM);
+    // Concrete 29-byte sequence:
+    //   [0..3)   "a\u05d0" (Identifier -> SPOOF_MIXED_DIR_IDENTIFIER at 1, cp=0x05D0)
+    //   [3..5)   "\r\n"    (uncovered gap)
+    //   [5..20)  LRI(5) RLO(8) PDI(11) PDF(14) RLI(17) (CommentContent: 4 findings!)
+    //   [20..29) LRE(20) PDF(23) PDI(26) (uncovered suffix: matched LRE/PDF + stray PDI!)
+    // "a" + D7 90 (U+05D0) + 0D 0A
+    buf[0i64] = 97u8;
+    buf[1i64] = 215u8; buf[2i64] = 144u8;
+    buf[3i64] = 13u8;  buf[4i64] = 10u8;
+    // U+2066 LRI: E2 81 A6
+    buf[5i64] = 226u8; buf[6i64] = 129u8; buf[7i64] = 166u8;
+    // U+202E RLO: E2 80 AE
+    buf[8i64] = 226u8; buf[9i64] = 128u8; buf[10i64] = 174u8;
+    // U+2069 PDI: E2 81 A9
+    buf[11i64] = 226u8; buf[12i64] = 129u8; buf[13i64] = 169u8;
+    // U+202C PDF: E2 80 AC
+    buf[14i64] = 226u8; buf[15i64] = 128u8; buf[16i64] = 172u8;
+    // U+2067 RLI: E2 81 A7
+    buf[17i64] = 226u8; buf[18i64] = 129u8; buf[19i64] = 167u8;
+    // U+202A LRE: E2 80 AA
+    buf[20i64] = 226u8; buf[21i64] = 128u8; buf[22i64] = 170u8;
+    // U+202C PDF: E2 80 AC
+    buf[23i64] = 226u8; buf[24i64] = 128u8; buf[25i64] = 172u8;
+    // U+2069 PDI: E2 81 A9
+    buf[26i64] = 226u8; buf[27i64] = 129u8; buf[28i64] = 169u8;
+    drop veil_bytes(buf[0i64...ROOM]);
+
+    int64:n = raw veil_range(29i64, 0i64, ROOM);
+    int64:from_b = raw veil_range(0i64, 0i64, ROOM);
+
+    SyntaxSpan[2]:spans = [
+        SyntaxSpan{ byte_lo: 0i64, byte_hi: 3i64, kind: SyntaxKind.Identifier },
+        SyntaxSpan{ byte_lo: 5i64, byte_hi: 20i64, kind: SyntaxKind.CommentContent }
+    ];
+    if ((n * n) % 7i64 == 3i64) {
+        spans[0i64] = SyntaxSpan{ byte_lo: 1i64, byte_hi: 2i64, kind: SyntaxKind.Other };
+    }
+    int64:sc = raw veil_range(2i64, 0i64, 2i64);
+
+    SpoofDiag[4]:out = [];
+    int64:cap = raw veil_range(4i64, 0i64, 4i64);
+    Result<int64>:res = audit_trojan_source(buf[0i64...n], spans[0i64...sc], from_b, out[0i64...cap]);
+    if (res.is_error) { pass 1i32; }
+    int64:w = res.value;
+    if (w != 4i64) { pass 2i32; }
+    if ((out[0i64].byte_off != 1i64) || (out[0i64].cp != CP_ALEF) || (out[0i64].flag != SPOOF_MIXED_DIR_IDENTIFIER)) { pass 3i32; }
+    if ((out[1i64].byte_off != 8i64) || (out[1i64].cp != CP_RLO) || (out[1i64].flag != SPOOF_UNCLOSED_OVERRIDE)) { pass 4i32; }
+    if ((out[2i64].byte_off != 8i64) || (out[2i64].cp != CP_RLO) || (out[2i64].flag != SPOOF_EXPLICIT_OVERRIDE)) { pass 5i32; }
+    if ((out[3i64].byte_off != 14i64) || (out[3i64].cp != CP_PDF) || (out[3i64].flag != SPOOF_STRAY_POP)) { pass 6i32; }
+
+    // Also exercise continuation-byte boundary check explicitly on valid UTF-8.
+    int64:probe = raw veil_range(2i64, 0i64, ROOM);
+    if (raw is_utf8_boundary(buf[0i64...n], probe)) { pass 7i32; }
+    pass 0i32;
+};
+
+func:push_u32_utf8 = NIL(buffer->:b, int64->:at, uint32:cp) never fails {
+    int64:p = <-at;
+    if (cp < 128u32) {
+        (<-b)[p] = cp =>! uint8;
+        <-at = p + 1i64;
+    } else if (cp < 2048u32) {
+        (<-b)[p] = (192u32 | (cp >> 6u32)) =>! uint8;
+        (<-b)[p + 1i64] = (128u32 | (cp & 63u32)) =>! uint8;
+        <-at = p + 2i64;
+    } else {
+        (<-b)[p] = (224u32 | (cp >> 12u32)) =>! uint8;
+        (<-b)[p + 1i64] = (128u32 | ((cp >> 6u32) & 63u32)) =>! uint8;
+        (<-b)[p + 2i64] = (128u32 | (cp & 63u32)) =>! uint8;
+        <-at = p + 3i64;
+    }
+    pass NIL;
+};
+
+func:test_unit = int32() never fails {
+    // 1. BidiBadRange checks: out-of-range from_byte, mid-codepoint from_byte, unsorted/overlapping/bad spans.
+    buffer:u = buffer_new(6i64);
+    int64:at = 0i64;
+    drop push_u32_utf8(@u, @at, CP_RLO);
+    drop push_u32_utf8(@u, @at, CP_PDF);
+    SyntaxSpan[0]:no_spans = [];
+    SpoofDiag[4]:out = [];
+
+    Result<int64>:r1 = audit_trojan_source(u[0i64...6i64], no_spans[0i64...0i64], -1i64, out[0i64...4i64]);
+    if (!r1.is_error) { pass 20i32; }
+    Result<int64>:r2 = audit_trojan_source(u[0i64...6i64], no_spans[0i64...0i64], 7i64, out[0i64...4i64]);
+    if (!r2.is_error) { pass 21i32; }
+    Result<int64>:r3 = audit_trojan_source(u[0i64...6i64], no_spans[0i64...0i64], 1i64, out[0i64...4i64]);
+    if (!r3.is_error) { pass 22i32; }
+
+    SyntaxSpan[1]:bad_lo_hi = [SyntaxSpan{ byte_lo: 3i64, byte_hi: 0i64, kind: SyntaxKind.Other }];
+    Result<int64>:r4 = audit_trojan_source(u[0i64...6i64], bad_lo_hi[0i64...1i64], 0i64, out[0i64...4i64]);
+    if (!r4.is_error) { pass 23i32; }
+
+    SyntaxSpan[1]:bad_mid = [SyntaxSpan{ byte_lo: 0i64, byte_hi: 2i64, kind: SyntaxKind.Other }];
+    Result<int64>:r5 = audit_trojan_source(u[0i64...6i64], bad_mid[0i64...1i64], 0i64, out[0i64...4i64]);
+    if (!r5.is_error) { pass 24i32; }
+
+    SyntaxSpan[2]:bad_ovl = [
+        SyntaxSpan{ byte_lo: 0i64, byte_hi: 6i64, kind: SyntaxKind.Other },
+        SyntaxSpan{ byte_lo: 3i64, byte_hi: 6i64, kind: SyntaxKind.Other }
+    ];
+    Result<int64>:r6 = audit_trojan_source(u[0i64...6i64], bad_ovl[0i64...2i64], 0i64, out[0i64...4i64]);
+    if (!r6.is_error) { pass 25i32; }
+
+    // 2. Deep >128 nesting: 200 balanced LRI..PDI -> 0 findings; 200 LRI + 199 PDI -> unclosed isolate!
+    buffer:deep = buffer_new(1200i64);
+    at = 0i64;
+    int64:i = 0i64;
+    while (i < 200i64) decreases (200i64 - i) { drop push_u32_utf8(@deep, @at, CP_LRI); i = i + 1i64; }
+    i = 0i64;
+    while (i < 200i64) decreases (200i64 - i) { drop push_u32_utf8(@deep, @at, CP_PDI); i = i + 1i64; }
+    Result<int64>:r7 = audit_trojan_source(deep[0i64...1200i64], no_spans[0i64...0i64], 0i64, out[0i64...4i64]);
+    if (r7.is_error) { pass 26i32; }
+    if (r7.value != 0i64) { pass 27i32; }
+
+    Result<int64>:r8 = audit_trojan_source(deep[0i64...1197i64], no_spans[0i64...0i64], 0i64, out[0i64...4i64]);
+    if (r8.is_error) { pass 28i32; }
+    if ((r8.value != 1i64) || (out[0i64].flag != SPOOF_UNCLOSED_ISOLATE) || (out[0i64].byte_off != 0i64)) { pass 29i32; }
+
+    // 3. Deep >128 mixed embeddings + isolates: 130 LRI + 3 LRE + 130 PDI -> unclosed embedding in overflow!
+    buffer:deep2 = buffer_new(800i64);
+    at = 0i64;
+    i = 0i64;
+    while (i < 130i64) decreases (130i64 - i) { drop push_u32_utf8(@deep2, @at, CP_LRI); i = i + 1i64; }
+    i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) { drop push_u32_utf8(@deep2, @at, CP_LRE); i = i + 1i64; }
+    i = 0i64;
+    while (i < 130i64) decreases (130i64 - i) { drop push_u32_utf8(@deep2, @at, CP_PDI); i = i + 1i64; }
+    Result<int64>:r9 = audit_trojan_source(deep2[0i64...at], no_spans[0i64...0i64], 0i64, out[0i64...4i64]);
+    if (r9.is_error) { pass 30i32; }
+    if ((r9.value < 1i64) || (out[0i64].flag != SPOOF_UNCLOSED_OVERRIDE)) { pass 31i32; }
+
+    // 4. Empty output slice validates arguments and returns 0.
+    SpoofDiag[0]:zero_out = [];
+    Result<int64>:r10 = audit_trojan_source(u[0i64...6i64], no_spans[0i64...0i64], 0i64, zero_out[0i64...0i64]);
+    if (r10.is_error) { pass 32i32; }
+    if (r10.value != 0i64) { pass 33i32; }
+    pass 0i32;
+};
+
+// --- Batch runner for tests/trojan_source_suite.py ---
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    fixed uint8[]:raw_bytes = string_bytes(rd.value);
+    buffer:b = buffer_new(raw_bytes.len);
+    int64:i = 0i64;
+    while (i < raw_bytes.len) decreases (raw_bytes.len - i) {
+        b[i] = raw_bytes[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:get_u32_le = int64(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => int64)
+       | ((src[at + 1i64] => int64) << 8i64)
+       | ((src[at + 2i64] => int64) << 16i64)
+       | ((src[at + 3i64] => int64) << 24i64);
+};
+
+func:append_u32 = NIL(List<uint8>->:out, uint32:v) never fails {
+    drop list_push(out, (v & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 8u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 16u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 24u32) & 255u32) =>! uint8);
+    pass NIL;
+};
+
+func:save_list = int32(cstring:path, List<uint8>->:out) never fails {
+    buffer:b = buffer_new(is (out.count > 0i64) : out.count : 1i64);
+    int64:i = 0i64;
+    while (i < out.count) decreases (out.count - i) {
+        b[i] = (<-out)[i];
+        i = i + 1i64;
+    }
+    fixed uint8[]:v = b[0i64...out.count];
+    Result<NIL>:wr = write_file(path, string_from_bytes(v.ptr, v.len));
+    pass (is (wr.is_error) : 82i32 : 0i32);
+};
+
+// Input:  u32 count, count * (u32 utf8_len, utf8 bytes, u32 from_byte, u32 out_cap, u32 span_count, span_count * (u32 lo, u32 hi, u8 kind)).
+// Output: count * (u8 is_err, u32 written, written * (u32 byte_off, u32 cp, u32 flag)).
+func:run_batch = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 40i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw get_u32_le(blob, 0i64);
+    int64:at = 4i64;
+
+    List<uint8>:out_bytes = raw list_init::<uint8>(8192i64);
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:ulen = raw get_u32_le(blob, at);
+        at = at + 4i64;
+        fixed uint8[]:utf8 = blob[at...(at + ulen)];
+        at = at + ulen;
+        int64:from_b = raw get_u32_le(blob, at);
+        int64:out_cap = raw get_u32_le(blob, at + 4i64);
+        int64:scnt = raw get_u32_le(blob, at + 8i64);
+        at = at + 12i64;
+
+        List<SyntaxSpan>:spans = raw filled(is (scnt > 0i64) : scnt : 1i64, SyntaxSpan{ byte_lo: 0i64, byte_hi: 0i64, kind: SyntaxKind.Other });
+        int64:s = 0i64;
+        while (s < scnt) decreases (scnt - s) {
+            int64:lo = raw get_u32_le(blob, at);
+            int64:hi = raw get_u32_le(blob, at + 4i64);
+            uint8:k = blob[at + 8i64];
+            spans[s] = SyntaxSpan{ byte_lo: lo, byte_hi: hi, kind: raw kind_of_u8(k) };
+            at = at + 9i64;
+            s = s + 1i64;
+        }
+
+        List<SpoofDiag>:diags = raw filled(is (out_cap > 0i64) : out_cap : 1i64, SpoofDiag{ byte_off: 0i64, cp: 0u32, flag: 0u32 });
+        Result<int64>:res = audit_trojan_source(utf8, spans[0i64...scnt], from_b, diags[0i64...out_cap]);
+        if (res.is_error) {
+            drop list_push(@out_bytes, 1u8);
+            drop append_u32(@out_bytes, 0u32);
+        } else {
+            int64:w = res.value;
+            drop list_push(@out_bytes, 0u8);
+            drop append_u32(@out_bytes, w =>! uint32);
+            int64:j = 0i64;
+            while (j < w) decreases (w - j) {
+                drop append_u32(@out_bytes, diags[j].byte_off =>! uint32);
+                drop append_u32(@out_bytes, diags[j].cp);
+                drop append_u32(@out_bytes, diags[j].flag);
+                j = j + 1i64;
+            }
+        }
+        c = c + 1i64;
+    }
+    pass (raw save_list(out_path, @out_bytes));
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 4i64) {
+        if (argv[1i64].ptr[0i64] == 98u8) { exit (raw run_batch(argv[2i64], argv[3i64])); }
+    }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    exit (raw test_unit());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (BidiParaTooLong)   { exit 1i32; },
+        (BidiNoSlot)        { exit 1i32; },
+        (BidiStaleHandle)   { exit 1i32; },
+        (BidiBadRange)      { exit 1i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

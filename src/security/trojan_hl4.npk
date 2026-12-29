@@ -1,0 +1,349 @@
+mod:trojan_hl4;
+
+// WP-15 (Track D, Part 1 of PORT-BIDI-09): Stateless CVE-2021-42574 Trojan Source auditor
+// (`audit_trojan_source`) detecting unclosed embeddings/overrides/isolates, stray PDF/PDI pops,
+// explicit LRO/RLO overrides, and mixed-direction identifiers.
+// WP-16 extends this file with Part 2 (UAX #9 HL4 structured-code mode `analyze_code_line`).
+use "../session/bidi_session.npk".*;
+use "../session/utf8_fastpath.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_AL  = 2u8;
+fixed uint8:CLS_LRE = 14u8;
+fixed uint8:CLS_LRO = 15u8;
+fixed uint8:CLS_RLE = 16u8;
+fixed uint8:CLS_RLO = 17u8;
+fixed uint8:CLS_PDF = 18u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_RLI = 20u8;
+fixed uint8:CLS_FSI = 21u8;
+fixed uint8:CLS_PDI = 22u8;
+
+fixed uint32:CP_LINE_SEP = 8232u32;     // U+2028 LINE SEPARATOR
+fixed int64:OPEN_STACK_CAP = 128i64;    // > UAX9_MAX_DEPTH (125); overflow tracked by counters
+
+#[derive(Copy)]
+struct:OpenCtl = {
+    int64:byte_off;
+    uint32:cp;
+    bool:is_iso;
+};
+
+// O(1) check whether `off` is a code-point boundary in `utf8` under WHATWG replacement mode.
+pub func:is_utf8_boundary = bool(fixed uint8[]:utf8, int64:off) never fails {
+    int64:n = utf8.len;
+    if ((off < 0i64) || (off > n)) { pass false; }
+    if ((off == 0i64) || (off == n)) { pass true; }
+    if ((utf8[off] & 192u8) != 128u8) { pass true; }
+    int64:p = off -% 1i64;
+    int64:lim = is (off > 3i64) : (off -% 3i64) : 0i64;
+    while ((p > lim) && ((utf8[p] & 192u8) == 128u8)) decreases (p - lim) {
+        p = p -% 1i64;
+    }
+    while (p < off) decreases (off - p) {
+        Utf8Step:st = raw utf8_decode_next(utf8, p);
+        int64:adv = st.len => int64;
+        if (adv <= 0i64) { pass false; }
+        p = p +% adv;
+    }
+    pass (p == off);
+};
+
+// Validates that `spans` are in range, lo <= hi, sorted, non-overlapping, and on code-point boundaries.
+pub func:validate_syntax_spans = NIL(fixed uint8[]:utf8, fixed SyntaxSpan[]:spans) {
+    int64:n = utf8.len;
+    int64:prev_hi = 0i64;
+    int64:k = 0i64;
+    while (k < spans.len) decreases (spans.len - k) {
+        SyntaxSpan:sp = spans[k];
+        if ((sp.byte_lo < prev_hi) || (sp.byte_lo > sp.byte_hi) || (sp.byte_hi > n)) {
+            fail BidiBadRange;
+        }
+        if ((!(raw is_utf8_boundary(utf8, sp.byte_lo))) || (!(raw is_utf8_boundary(utf8, sp.byte_hi)))) {
+            fail BidiBadRange;
+        }
+        prev_hi = sp.byte_hi;
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:validate_audit_args = NIL(fixed uint8[]:utf8, fixed SyntaxSpan[]:spans, int64:from_byte) {
+    if (!(raw is_utf8_boundary(utf8, from_byte))) { fail BidiBadRange; }
+    relay validate_syntax_spans(utf8, spans);
+    pass NIL;
+};
+
+func:is_line_break_cp = bool(uint32:cp) pure never fails {
+    pass ((raw is_para_break_cp(cp)) || (cp == CP_LINE_SEP));
+};
+
+// Returns the byte offset just past the next physical line terminator in [from, stop),
+// keeping CR LF together as one break, or `stop` if none occurs.
+func:next_line_end = int64(fixed uint8[]:utf8, int64:from, int64:stop) never fails {
+    int64:i = from;
+    while (i < stop) decreases (stop - i) {
+        uint8:b0 = utf8[i];
+        if (b0 < 128u8) {
+            if (b0 <= 30u8) {
+                if (b0 == 13u8) {
+                    if ((stop -% i >= 2i64) && (utf8[i +% 1i64] == 10u8)) { pass (i +% 2i64); }
+                    pass (i +% 1i64);
+                }
+                if ((b0 == 10u8) || (b0 >= 28u8)) { pass (i +% 1i64); }
+            }
+            i = i +% 1i64;
+        } else {
+            Utf8Step:st = raw utf8_decode_next(utf8, i);
+            int64:adv = st.len => int64;
+            if (adv <= 0i64) { pass stop; }
+            int64:next = i +% adv;
+            if (next > stop) { pass stop; }
+            if (raw is_line_break_cp(st.cp)) { pass next; }
+            i = next;
+        }
+    }
+    pass stop;
+};
+
+func:diag_less = bool(SpoofDiag:a, SpoofDiag:b) pure never fails {
+    pass ((a.byte_off < b.byte_off) || ((a.byte_off == b.byte_off) && (a.flag < b.flag)));
+};
+
+// Inserts `d` into `out[base..written]` in ascending (byte_off, flag) order, evicting the
+// largest entry inside this scope if `out` is full and `d` precedes it.
+func:insert_diag = NIL(
+    SpoofDiag[]:out, int64:base, int64->:written, SpoofDiag:d
+) never fails {
+    int64:cap = out.len;
+    int64:w = <-written;
+    if ((cap <= 0i64) || (base < 0i64) || (base >= cap) || (w < base)) { pass NIL; }
+    if (w > cap) { w = cap; }
+    if ((w == cap) && (!(raw diag_less(d, out[cap -% 1i64])))) { pass NIL; }
+    int64:ins = is (w < cap) : w : (cap -% 1i64);
+    while (ins > base) decreases (ins - base) {
+        SpoofDiag:prev = out[ins -% 1i64];
+        if (!(raw diag_less(d, prev))) { break; }
+        out[ins] = prev;
+        ins = ins -% 1i64;
+    }
+    out[ins] = d;
+    if (w < cap) { <-written = w +% 1i64; }
+    pass NIL;
+};
+
+func:emit_if_ge = NIL(
+    SpoofDiag[]:out, int64:base, int64->:written, int64:from_byte,
+    int64:off, uint32:cp, uint32:flag
+) never fails {
+    if (off >= from_byte) {
+        drop insert_diag(out, base, written, SpoofDiag{ byte_off: off, cp: cp, flag: flag });
+    }
+    pass NIL;
+};
+
+// Audits one single-line token/scope [lo, hi) for CVE-2021-42574 controls and (when
+// kind == Identifier) mixed-direction scripts, emitting findings with byte_off >= from_byte
+// in ascending (byte_off, flag) order.
+func:audit_scope = NIL(
+    fixed uint8[]:utf8, int64:lo, int64:hi, SyntaxKind:kind, int64:from_byte,
+    SpoofDiag[]:out, int64:base, int64->:written
+) never fails {
+    if ((hi <= lo) || (hi <= from_byte) || (out.len <= 0i64)) { pass NIL; }
+
+    // Fast path: ASCII + U+0080..U+057F contains zero R/AL characters and zero bidi controls.
+    int64:first_non_ltr = raw scan_fast_ltr(utf8[lo...hi], 0i64);
+    if (first_non_ltr >= hi -% lo) { pass NIL; }
+
+    bool:is_ident = (kind == SyntaxKind.Identifier);
+    bool:has_ltr = false;
+    bool:has_rtl = false;
+    bool:mixed_emitted = false;
+
+    OpenCtl[128]:open_stk = [];
+    int64:sp = 0i64;
+    int64:ovf_iso = 0i64;
+    int64:ovf_iso_off = 0i64;
+    uint32:ovf_iso_cp = 0u32;
+    int64:ovf_emb = 0i64;
+    int64:ovf_emb_off = 0i64;
+    uint32:ovf_emb_cp = 0u32;
+    int64:ovf_emb_in_iso = 0i64;
+    int64:ovf_emb_in_iso_off = 0i64;
+    uint32:ovf_emb_in_iso_cp = 0u32;
+
+    // Non-identifiers can skip the leading pure-LTR prefix; identifiers scan from `lo` to see L.
+    int64:pos = is (is_ident) : lo : (lo +% first_non_ltr);
+    while (pos < hi) decreases (hi - pos) {
+        Utf8Step:st = raw utf8_decode_next(utf8, pos);
+        int64:adv = st.len => int64;
+        if (adv <= 0i64) { break; }
+        uint32:cp = st.cp;
+        uint8:cls = (raw lookup_bidi_props(cp)) & PROP_CLASS;
+
+        if (is_ident && (!mixed_emitted)) {
+            if (cls == CLS_L) {
+                has_ltr = true;
+                if (has_rtl) {
+                    mixed_emitted = true;
+                    drop emit_if_ge(out, base, written, from_byte, pos, cp, SPOOF_MIXED_DIR_IDENTIFIER);
+                }
+            } else if ((cls == CLS_R) || (cls == CLS_AL)) {
+                has_rtl = true;
+                if (has_ltr) {
+                    mixed_emitted = true;
+                    drop emit_if_ge(out, base, written, from_byte, pos, cp, SPOOF_MIXED_DIR_IDENTIFIER);
+                }
+            }
+        }
+
+        if ((cls >= CLS_LRE) && (cls <= CLS_RLO)) {
+            if ((cls == CLS_LRO) || (cls == CLS_RLO)) {
+                drop emit_if_ge(out, base, written, from_byte, pos, cp, SPOOF_EXPLICIT_OVERRIDE);
+            }
+            if ((ovf_iso == 0i64) && (ovf_emb == 0i64) && (sp < OPEN_STACK_CAP)) {
+                open_stk[sp] = OpenCtl{ byte_off: pos, cp: cp, is_iso: false };
+                sp = sp +% 1i64;
+            } else if (ovf_iso > 0i64) {
+                if (ovf_emb_in_iso == 0i64) {
+                    ovf_emb_in_iso_off = pos;
+                    ovf_emb_in_iso_cp = cp;
+                }
+                ovf_emb_in_iso = ovf_emb_in_iso +% 1i64;
+            } else {
+                if (ovf_emb == 0i64) {
+                    ovf_emb_off = pos;
+                    ovf_emb_cp = cp;
+                }
+                ovf_emb = ovf_emb +% 1i64;
+            }
+        } else if ((cls >= CLS_LRI) && (cls <= CLS_FSI)) {
+            if ((ovf_iso == 0i64) && (ovf_emb == 0i64) && (sp < OPEN_STACK_CAP)) {
+                open_stk[sp] = OpenCtl{ byte_off: pos, cp: cp, is_iso: true };
+                sp = sp +% 1i64;
+            } else {
+                if (ovf_iso == 0i64) {
+                    ovf_iso_off = pos;
+                    ovf_iso_cp = cp;
+                }
+                ovf_iso = ovf_iso +% 1i64;
+            }
+        } else if (cls == CLS_PDF) {
+            if (ovf_iso > 0i64) {
+                if (ovf_emb_in_iso > 0i64) {
+                    ovf_emb_in_iso = ovf_emb_in_iso -% 1i64;
+                } else {
+                    drop emit_if_ge(out, base, written, from_byte, pos, cp, SPOOF_STRAY_POP);
+                }
+            } else if (ovf_emb > 0i64) {
+                ovf_emb = ovf_emb -% 1i64;
+            } else if ((sp > 0i64) && (!open_stk[sp -% 1i64].is_iso)) {
+                sp = sp -% 1i64;
+            } else {
+                drop emit_if_ge(out, base, written, from_byte, pos, cp, SPOOF_STRAY_POP);
+            }
+        } else if (cls == CLS_PDI) {
+            if (ovf_iso > 0i64) {
+                if (ovf_emb_in_iso > 0i64) {
+                    drop emit_if_ge(out, base, written, from_byte, ovf_emb_in_iso_off, ovf_emb_in_iso_cp, SPOOF_UNCLOSED_OVERRIDE);
+                    ovf_emb_in_iso = 0i64;
+                }
+                ovf_iso = ovf_iso -% 1i64;
+            } else {
+                // Find topmost isolate frame in open_stk.
+                int64:iso_idx = sp -% 1i64;
+                while ((iso_idx >= 0i64) && (!open_stk[iso_idx].is_iso)) decreases (iso_idx + 1i64) {
+                    iso_idx = iso_idx -% 1i64;
+                }
+                if (iso_idx < 0i64) {
+                    drop emit_if_ge(out, base, written, from_byte, pos, cp, SPOOF_STRAY_POP);
+                } else {
+                    // Any embeddings above this isolate are unclosed and terminated by this PDI.
+                    int64:u = iso_idx +% 1i64;
+                    while (u < sp) decreases (sp - u) {
+                        OpenCtl:ent = open_stk[u];
+                        drop emit_if_ge(out, base, written, from_byte, ent.byte_off, ent.cp, SPOOF_UNCLOSED_OVERRIDE);
+                        u = u +% 1i64;
+                    }
+                    if (ovf_emb > 0i64) {
+                        drop emit_if_ge(out, base, written, from_byte, ovf_emb_off, ovf_emb_cp, SPOOF_UNCLOSED_OVERRIDE);
+                        ovf_emb = 0i64;
+                    }
+                    sp = iso_idx;
+                }
+            }
+        }
+        pos = pos +% adv;
+    }
+
+    // End of scope: every remaining open control is unclosed inside this token/line.
+    int64:r = 0i64;
+    while (r < sp) decreases (sp - r) {
+        OpenCtl:ent = open_stk[r];
+        uint32:flag = is (ent.is_iso) : SPOOF_UNCLOSED_ISOLATE : SPOOF_UNCLOSED_OVERRIDE;
+        drop emit_if_ge(out, base, written, from_byte, ent.byte_off, ent.cp, flag);
+        r = r +% 1i64;
+    }
+    if (ovf_emb > 0i64) {
+        drop emit_if_ge(out, base, written, from_byte, ovf_emb_off, ovf_emb_cp, SPOOF_UNCLOSED_OVERRIDE);
+    }
+    if (ovf_iso > 0i64) {
+        drop emit_if_ge(out, base, written, from_byte, ovf_iso_off, ovf_iso_cp, SPOOF_UNCLOSED_ISOLATE);
+    }
+    if (ovf_emb_in_iso > 0i64) {
+        drop emit_if_ge(out, base, written, from_byte, ovf_emb_in_iso_off, ovf_emb_in_iso_cp, SPOOF_UNCLOSED_OVERRIDE);
+    }
+    pass NIL;
+};
+
+func:audit_region = NIL(
+    fixed uint8[]:utf8, int64:reg_lo, int64:reg_hi, SyntaxKind:kind,
+    int64:from_byte, SpoofDiag[]:out, int64->:written
+) never fails {
+    if ((reg_hi <= reg_lo) || (reg_hi <= from_byte) || ((<-written) >= out.len)) { pass NIL; }
+    int64:line_lo = reg_lo;
+    while ((line_lo < reg_hi) && ((<-written) < out.len)) decreases (reg_hi - line_lo) {
+        int64:line_hi = raw next_line_end(utf8, line_lo, reg_hi);
+        if (line_hi <= line_lo) { break; }
+        drop audit_scope(utf8, line_lo, line_hi, kind, from_byte, out, <-written, written);
+        line_lo = line_hi;
+    }
+    pass NIL;
+};
+
+func:audit_trojan_source_validated = int64(
+    fixed uint8[]:utf8, fixed SyntaxSpan[]:spans, int64:from_byte, SpoofDiag[]:out
+) never fails {
+    int64:written = 0i64;
+    if (out.len <= 0i64) { pass 0i64; }
+    int64:cursor = 0i64;
+    int64:k = 0i64;
+    while ((k < spans.len) && (written < out.len)) decreases (spans.len - k) {
+        SyntaxSpan:sp = spans[k];
+        if (sp.byte_lo > cursor) {
+            drop audit_region(utf8, cursor, sp.byte_lo, SyntaxKind.Other, from_byte, out, @written);
+        }
+        if ((written < out.len) && (sp.byte_hi > sp.byte_lo)) {
+            drop audit_region(utf8, sp.byte_lo, sp.byte_hi, sp.kind, from_byte, out, @written);
+        }
+        cursor = sp.byte_hi;
+        k = k +% 1i64;
+    }
+    if ((written < out.len) && (cursor < utf8.len)) {
+        drop audit_region(utf8, cursor, utf8.len, SyntaxKind.Other, from_byte, out, @written);
+    }
+    pass written;
+};
+
+// PORT-BIDI-09: Stateless CVE-2021-42574 Trojan Source & mixed-direction identifier auditor.
+// Writes up to `out.len` SpoofDiag findings with `byte_off >= from_byte` in ascending order
+// and returns the count written. Fails with BidiBadRange on out-of-range, non-boundary,
+// unsorted, or overlapping inputs.
+pub func:audit_trojan_source = int64(
+    fixed uint8[]:utf8, fixed SyntaxSpan[]:spans, int64:from_byte, SpoofDiag[]:out
+) {
+    relay validate_audit_args(utf8, spans, from_byte);
+    pass (raw audit_trojan_source_validated(utf8, spans, from_byte, out));
+};

@@ -34,8 +34,14 @@ scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="${LLVM_BIN:-/usr/lib/llvm-20/bin}:$PATH:$HOME/.local/bin"
 pp="${IKOS_PP:-ikos-pp}"
 analyzer="${IKOS_ANALYZER:-ikos-analyzer}"
-command -v "$pp" >/dev/null || die "ikos-pp not found (set IKOS_PP)"
-command -v "$analyzer" >/dev/null || die "ikos-analyzer not found (set IKOS_ANALYZER)"
+if ! command -v "$pp" >/dev/null || ! command -v "$analyzer" >/dev/null; then
+  if [[ "${NPKTEXT_BIDI_ALLOW_NO_NIKOS:-0}" == "1" ]]; then
+    echo "[verify_nikos] SKIPPED (NPKTEXT_BIDI_ALLOW_NO_NIKOS=1, no ikos-pp/ikos-analyzer): $*"
+    exit 0
+  fi
+  command -v "$pp" >/dev/null || die "ikos-pp not found (set IKOS_PP)"
+  die "ikos-analyzer not found (set IKOS_ANALYZER)"
+fi
 record_file="${NIKOS_RECORD:-$scripts/../tests/nikos_unproven.json}"
 
 usage="usage: scripts/verify_nikos.sh [--record [--domains a,b]] [program.npk | program.ll] [entry-point]"

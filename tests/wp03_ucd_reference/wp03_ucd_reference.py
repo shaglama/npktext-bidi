@@ -189,11 +189,16 @@ func:failsafe = int32(Error:e) {{
     # Verify NIKOS proves the generated trie & mirror binary-search harness SAFE.
     rec = work / "rec.json"
     rec.write_text("{}\n")
-    subprocess.run(
+    nikos_res = subprocess.run(
         [ROOT / "scripts/verify_nikos.sh", f"{prefix}.ll"],
         check=True,
         env={**dict(__import__("os").environ), "NIKOS_RECORD": str(rec)},
+        capture_output=True,
+        text=True,
     )
+    if nikos_res.stdout:
+        print(nikos_res.stdout, end="")
+    return "[verify_nikos] SKIPPED" in nikos_res.stdout
 
 
 def check_reference_extras(ucd: gen.UcdBidiData) -> None:
@@ -269,14 +274,15 @@ def main() -> None:
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="npktext-bidi-wp03-") as tmp:
         work = Path(tmp)
         tables_npk = check_generator(work, ucd_dir)
-        check_generated_nitpick_tables(work, tables_npk, ucd)
+        nikos_skipped = check_generated_nitpick_tables(work, tables_npk, ucd)
 
     check_reference_extras(ucd)
     n_char = ref.verify_bidi_character_test(ucd_dir, ucd)
     n_bidi = ref.verify_bidi_test(ucd_dir)
+    nikos_note = "NIKOS SKIPPED" if nikos_skipped else "NIKOS SAFE"
     print(
         f"WP-03 PASS: gen_ucd_bidi_tables.py deterministic ({EXPECTED_RODATA:,} B compiled RODATA, "
-        f"1,114,112/1,114,112 code points at -O0/-O2, NIKOS SAFE) and uax9_reference.py passed "
+        f"1,114,112/1,114,112 code points at -O0/-O2, {nikos_note}) and uax9_reference.py passed "
         f"{n_bidi:,} BidiTest + {n_char:,} BidiCharacterTest = {n_bidi + n_char:,}/861,948 cases"
     )
 

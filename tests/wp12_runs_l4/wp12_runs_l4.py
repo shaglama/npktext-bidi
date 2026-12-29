@@ -339,6 +339,8 @@ def check_ir_and_reachability(ll_path: Path, keep: Path) -> tuple[int, int, int]
         assert name not in seen_fn, f"recursion in {name}"
 
     target_funcs = {k: all_r_funcs[k] for k in WP12_FUNCS}
+    if os.environ.get("NPKTEXT_BIDI_ALLOW_NO_NIKOS") == "1" and not list(keep.glob("*.db")):
+        return 0, len(target_funcs), len(all_r_funcs)
     places, seen = collections.defaultdict(set), collections.defaultdict(set)
     for ll in keep.glob("*.ll"):
         text = ll.read_text()
@@ -403,8 +405,7 @@ def main() -> None:
         f"({total_runs:,} visual runs, {total_mirrors:,} L4 mirrors) verified at -O0/-O2 with exact "
         f"pagination & 0 HarfBuzz double-reversal defects; exhaustive L4 sweep matched all {n_all_mir} "
         f"Unicode 18.0.0 Bidi_Mirrored=Y code points ({n_cp} cp-mirrored + {n_rtlm} rtlm-only, 0 on LTR); "
-        f"{len(HARNESSES)} NIKOS harnesses SAFE ({total_acc}/{total_acc} accesses in {n_wp12} WP-12 funcs, "
-        f"0 floats/recursion across all {n_all} funcs)"
+        + (f"{len(HARNESSES)} NIKOS harnesses SKIPPED (IR checked: 0 floats/recursion across all {n_all} funcs)" if total_acc == 0 else f"{len(HARNESSES)} NIKOS harnesses SAFE ({total_acc}/{total_acc} accesses in {n_wp12} WP-12 funcs, 0 floats/recursion across all {n_all} funcs)")
     )
 
 

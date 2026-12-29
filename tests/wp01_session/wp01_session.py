@@ -37,8 +37,15 @@ def retire(copy: Path) -> None:
 with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(4) as pool:
     retired = pool.submit(retire, Path(folder, "copy"))
     prefix = run(SOURCE, Path(folder, "out"))
-    proofs = [pool.submit(subprocess.run, [ROOT / "scripts/verify_nikos.sh", f"{prefix}.ll", f"npk.{SOURCE.stem}.{name}"], check=True)
+    proofs = [pool.submit(subprocess.run, [ROOT / "scripts/verify_nikos.sh", f"{prefix}.ll", f"npk.{SOURCE.stem}.{name}"], check=True, capture_output=True, text=True)
               for name in HARNESSES]
-    for job in (retired, *proofs):
-        job.result()
-print(f"WP-01 PASS: contracts, session memory, handles and lines at -O0 and -O2, retired slots, and {len(HARNESSES)} NIKOS harnesses")
+    retired.result()
+    nikos_skipped = False
+    for job in proofs:
+        res = job.result()
+        if res.stdout:
+            print(res.stdout, end="")
+        if "[verify_nikos] SKIPPED" in res.stdout:
+            nikos_skipped = True
+nikos_note = f"{len(HARNESSES)} NIKOS harnesses SKIPPED" if nikos_skipped else f"{len(HARNESSES)} NIKOS harnesses"
+print(f"WP-01 PASS: contracts, session memory, handles and lines at -O0 and -O2, retired slots, and {nikos_note}")

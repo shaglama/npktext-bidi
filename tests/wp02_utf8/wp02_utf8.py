@@ -178,7 +178,7 @@ def main() -> None:
         work = Path(folder)
         prefix = Path(subprocess.check_output([ROOT / "scripts/build.sh", "-o", work / "out", SOURCE], text=True).strip())
         proofs = [
-            pool.submit(subprocess.run, [ROOT / "scripts/verify_nikos.sh", f"{prefix}.ll", f"npk.{SOURCE.stem}.{name}"], check=True)
+            pool.submit(subprocess.run, [ROOT / "scripts/verify_nikos.sh", f"{prefix}.ll", f"npk.{SOURCE.stem}.{name}"], check=True, capture_output=True, text=True)
             for name in HARNESSES
         ]
         for level in ("O0", "O2"):
@@ -186,12 +186,18 @@ def main() -> None:
             subprocess.run([exe], check=True)
             verify_batch(exe, work, cases, expected)
             verify_sweep3(exe)
+        nikos_skipped = False
         for job in proofs:
-            job.result()
+            res = job.result()
+            if res.stdout:
+                print(res.stdout, end="")
+            if "[verify_nikos] SKIPPED" in res.stdout:
+                nikos_skipped = True
+    nikos_note = f"{len(HARNESSES)} NIKOS harnesses SKIPPED" if nikos_skipped else f"{len(HARNESSES)} NIKOS harnesses SAFE"
     print(
         f"WP-02 PASS (AT-BIDI-04): {len(cases):,} 1/2/4/5-byte cases + 16,777,216 3-byte sequences "
         f"matched CPython code points & byte ranges at -O0 and -O2, pure-LTR fast path verified "
-        f"(1 KiB & 1 MiB ASCII/Latin-1, 0 retained/scratch change), and {len(HARNESSES)} NIKOS harnesses SAFE"
+        f"(1 KiB & 1 MiB ASCII/Latin-1, 0 retained/scratch change), and {nikos_note}"
     )
 
 

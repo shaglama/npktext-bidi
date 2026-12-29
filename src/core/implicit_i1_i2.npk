@@ -1,0 +1,345 @@
+mod:implicit_i1_i2;
+
+// WP-10 (Track B, PORT-BIDI-06): UAX #9 rev 52 I1/I2 implicit level resolver (0..126),
+// the `analyze_paragraph` driver chaining WP-02 and WP-05..10 with multi-segment P1
+// storage into BidiSession, and `paragraph_level`, `paragraph_flags`,
+// `paragraph_level_runs`, and `release_paragraph`.
+pub use "./explicit_x1_x8.npk".*;
+pub use "./weak_w1_w7.npk".*;
+pub use "./brackets_n0_n2.npk".*;
+use "../session/bidi_session.npk".*;
+use "../session/utf8_fastpath.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_EN  = 3u8;
+fixed uint8:CLS_AN  = 6u8;
+fixed uint8:CLS_LRE = 14u8;
+fixed uint8:CLS_PDI = 22u8;
+
+fixed uint8:MAX_EXPLICIT_U8 = 125u8;
+
+// UAX #9 I1 & I2 for a single surviving character:
+//   Even e (0..124): R -> e + 1, AN | EN -> e + 2, else e.
+//   Odd  e (1..125): L | AN | EN -> e + 1, else e.
+// Strictly bounded within 0..126 with zero arithmetic overflow.
+pub func:resolve_implicit_level = uint8(uint8:embed_lvl, uint8:cls) pure never fails {
+    uint8:e = is (embed_lvl > MAX_EXPLICIT_U8) : MAX_EXPLICIT_U8 : embed_lvl;
+    if ((e & 1u8) == 0u8) {
+        if (cls == CLS_R) { pass (e +% 1u8); }
+        if ((cls == CLS_AN) || (cls == CLS_EN)) { pass (e +% 2u8); }
+        pass e;
+    }
+    if ((cls == CLS_L) || (cls == CLS_AN) || (cls == CLS_EN)) { pass (e +% 1u8); }
+    pass e;
+};
+
+// UAX #9 I1 & I2 in-place across all surviving (non-X9) characters in `chars[0..n]`.
+pub func:resolve_implicit_i1_i2 = NIL(CharSlot[]:chars) never fails {
+    int64:n = chars.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:lv = chars[i].level;
+        if (lv != LEVEL_REMOVED) {
+            chars[i].level = raw resolve_implicit_level(lv, chars[i].kind);
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// Zero-scratch pure-LTR detector for AutoLtr / FixedLtr paragraphs:
+// SWAR-skips ASCII and valid U+0080..U+057F, then checks remaining code points via the
+// UCD trie. Returns true iff no character has BidiClass in {R, AL, AN, LRE..PDI}.
+pub func:is_pure_ltr_utf8 = bool(fixed uint8[]:utf8) never fails {
+    int64:n = utf8.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:next = raw scan_fast_ltr(utf8, i);
+        if (next >= n) { pass true; }
+        Utf8Step:st = raw utf8_decode_next(utf8, next);
+        int64:adv = st.len => int64;
+        if (adv <= 0i64) { pass false; }
+        uint8:props = raw lookup_bidi_props(st.cp);
+        if (raw bidi_props_need_full(props)) { pass false; }
+        i = next +% adv;
+    }
+    pass true;
+};
+
+// Non-failing P1 segment end finder for valid `from` in [0, utf8.len].
+func:find_seg_end = int64(fixed uint8[]:utf8, int64:from) never fails {
+    Result<int64>:r = next_paragraph_break(utf8, from);
+    if (r.is_error) { pass utf8.len; }
+    pass r.value;
+};
+
+// Maximum code-point count among all P1 segments in `utf8` (determines scratch needed).
+func:max_segment_chars = int64(fixed uint8[]:utf8) never fails {
+    int64:n = utf8.len;
+    int64:pos = 0i64;
+    int64:best = 0i64;
+    while (pos < n) decreases (n - pos) {
+        int64:stop = raw find_seg_end(utf8, pos);
+        if (stop <= pos) { break; }
+        int64:cnt = raw utf8_count_codepoints(utf8[pos...stop]);
+        if (cnt > best) { best = cnt; }
+        pos = stop;
+    }
+    pass best;
+};
+
+// Runs X1..I2 on `s.scratch.chars[0..n]` decoded from `seg_utf8` with `link[0..n]` already
+// populated by `link_isolates`. Leaves resolved levels (0..126 or LEVEL_REMOVED) in
+// `s.scratch.chars[0..n].level` and returns X1..X8 PARA_*/SPOOF_* security flags.
+pub func:analyze_segment_in_scratch = uint32(
+    BidiSession->:s, fixed uint8[]:seg_utf8, int64:n, uint8:seg_level
+) never fails {
+    if ((n <= 0i64) || (n >= s.scratch.chars.count) || (n >= s.scratch.link.count)
+        || (n >= s.scratch.order.count) || (n >= s.scratch.pair.count)
+        || (n >= s.scratch.strong_l.count) || (n >= s.scratch.strong_r.count)) {
+        pass 0u32;
+    }
+    drop populate_bracket_links(seg_utf8, s.scratch.chars[0i64...n], s.scratch.link[0i64...n]);
+    uint32:flags = raw resolve_explicit_x1_x8(
+        s.scratch.chars[0i64...n], s.scratch.link[0i64...n], seg_level
+    );
+    discard(raw apply_x9_mark(s.scratch.chars[0i64...n]));
+
+    IrsIter:it = raw irs_iter_init(seg_level);
+    while (it.scan < n) decreases (n - it.scan) {
+        IrsSpan:sp = raw irs_next(
+            @it,
+            s.scratch.chars[0i64...n],
+            s.scratch.link[0i64...n],
+            s.scratch.order[0i64...n]
+        );
+        if (sp.len == 0i64) { break; }
+        drop resolve_weak_w1_w7(
+            s.scratch.chars[0i64...n],
+            s.scratch.order[0i64...sp.len],
+            sp.sos
+        );
+        drop resolve_neutrals_n0_n2(
+            s.scratch.chars[0i64...n],
+            s.scratch.link[0i64...n],
+            s.scratch.order[0i64...sp.len],
+            sp.level,
+            sp.sos,
+            sp.eos,
+            s.scratch.pair[0i64...sp.len],
+            s.scratch.strong_l[0i64...(sp.len +% 1i64)],
+            s.scratch.strong_r[0i64...(sp.len +% 1i64)]
+        );
+    }
+    drop resolve_implicit_i1_i2(s.scratch.chars[0i64...n]);
+    pass flags;
+};
+
+// Stores one resolved segment (`s.scratch.chars[0..n]`) into `s.paras[slot]` starting at
+// byte offset `seg_start` (ending at `seg_end`). X9-removed characters take the level of the
+// preceding surviving character (or `seg_level` at start of segment) per UAX #9 sec 5.2 L1
+// so every byte belongs to a run while original class in `classes[]` preserves X9 identity.
+// Returns PARA_HAS_RTL if `seg_level == 1` or any character resolved to an odd level.
+pub func:store_segment_bytes = uint32(
+    BidiSession->:s, int64:slot, int64:seg_start, int64:seg_end, int64:n, uint8:seg_level
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count) || (n <= 0i64) || (n > s.scratch.chars.count)) {
+        pass 0u32;
+    }
+    int64:llen = s.paras[slot].levels.len;
+    int64:clen_buf = s.paras[slot].classes.len;
+    if ((seg_start < 0i64) || (seg_end > llen) || (seg_end > clen_buf) || (seg_end < seg_start)) {
+        pass 0u32;
+    }
+
+    uint8:base_lvl = is ((seg_level & 1u8) != 0u8) : 1u8 : 0u8;
+    uint8:rtl_bit = is (base_lvl == 1u8) : BYTE_SEG_RTL : 0u8;
+    uint32:rtl_flag = is (base_lvl == 1u8) : PARA_HAS_RTL : 0u32;
+    uint8:prev_vis_lvl = base_lvl;
+    int64:boff = seg_start;
+
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        CharSlot:ch = s.scratch.chars[i];
+        uint8:orig_cls = ch.props & PROP_CLASS;
+        uint8:eff_lvl = is (ch.level == LEVEL_REMOVED) : prev_vis_lvl : ch.level;
+        if (ch.level != LEVEL_REMOVED) { prev_vis_lvl = ch.level; }
+        if ((eff_lvl & 1u8) != 0u8) { rtl_flag = PARA_HAS_RTL; }
+
+        uint8:lvl_byte = (eff_lvl & BYTE_LEVEL) | (ch.props & PROP_MIRRORED);
+        uint8:start_bit = is (i == 0i64) : BYTE_SEG_START : 0u8;
+        uint8:cls_byte = orig_cls | start_bit | rtl_bit;
+
+        int64:clen = ch.len => int64;
+        int64:b = 0i64;
+        while ((b < clen) && (boff < seg_end)) decreases (clen - b) {
+            s.paras[slot].levels[boff] = lvl_byte;
+            s.paras[slot].classes[boff] = is (b == 0i64) : cls_byte : (cls_byte | BYTE_CONT);
+            boff = boff +% 1i64;
+            b = b +% 1i64;
+        }
+        i = i +% 1i64;
+    }
+    pass rtl_flag;
+};
+
+func:analyze_paragraph_body = NIL(
+    BidiSession->:s, int64:slot, fixed uint8[]:utf8, ParagraphDir:dir
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count)) { pass NIL; }
+    int64:blen = utf8.len;
+    if (blen == 0i64) {
+        uint8:empty_lvl = is ((dir == ParagraphDir.AutoRtl) || (dir == ParagraphDir.FixedRtl)) : 1u8 : 0u8;
+        s.paras[slot].level = empty_lvl;
+        s.paras[slot].flags = is (empty_lvl == 1u8) : PARA_HAS_RTL : 0u32;
+        pass NIL;
+    }
+
+    int64:seg_start = 0i64;
+    bool:first_seg = true;
+    uint8:first_level = 0u8;
+    uint32:all_flags = 0u32;
+
+    while (seg_start < blen) decreases (blen - seg_start) {
+        int64:seg_end = raw find_seg_end(utf8, seg_start);
+        if (seg_end <= seg_start) { break; }
+        fixed uint8[]:seg = utf8[seg_start...seg_end];
+        int64:cap = s.scratch.chars.count;
+        int64:n = raw decode_segment_chars(seg, s.scratch.chars[0i64...cap]);
+        if ((n > 0i64) && (n < cap) && (n <= s.scratch.link.count) && (n <= s.scratch.order.count)) {
+            drop link_isolates(
+                s.scratch.chars[0i64...n],
+                s.scratch.link[0i64...n],
+                s.scratch.order[0i64...n]
+            );
+            uint8:seg_lvl = raw resolve_paragraph_level(
+                s.scratch.chars[0i64...n], s.scratch.link[0i64...n], dir
+            );
+            if (first_seg) {
+                first_level = seg_lvl;
+                first_seg = false;
+            }
+            uint32:sf = raw analyze_segment_in_scratch(s, seg, n, seg_lvl);
+            uint32:rf = raw store_segment_bytes(s, slot, seg_start, seg_end, n, seg_lvl);
+            all_flags = all_flags | sf | rf;
+        }
+        seg_start = seg_end;
+    }
+
+    s.paras[slot].level = first_level;
+    s.paras[slot].flags = all_flags;
+    pass NIL;
+};
+
+// PORT-BIDI-07 public entry (implemented in WP-10): runs P1..I2 once over `utf8` and
+// stores the per-byte levels and classes in `s`. Pure-LTR paragraphs under AutoLtr/FixedLtr
+// bypass scratch and per-byte storage completely (O(1) memory, exempt from max_para_bytes).
+// Fails with BidiParaTooLong or BidiNoSlot without mutating `s`.
+pub func:analyze_paragraph = ParaId(
+    BidiSession->:s, fixed uint8[]:utf8, ParagraphDir:dir
+) {
+    if ((dir == ParagraphDir.AutoLtr) || (dir == ParagraphDir.FixedLtr)) {
+        if (raw is_pure_ltr_utf8(utf8)) {
+            pass relay para_open_ltr(s, utf8.len);
+        }
+    }
+    if (utf8.len > s.lim.max_para_bytes) { fail BidiParaTooLong; }
+    int64:max_chars = raw max_segment_chars(utf8);
+    if (max_chars > utf8.len) { max_chars = utf8.len; }
+    ParaId:para_id = relay para_open(s, utf8.len, max_chars);
+    int64:slot = relay para_index(s, para_id);
+    drop analyze_paragraph_body(s, slot, utf8, dir);
+    pass para_id;
+};
+
+pub func:release_paragraph = NIL(BidiSession->:s, ParaId:id) {
+    relay para_close(s, id);
+    pass NIL;
+};
+
+pub func:paragraph_level = uint8(BidiSession->:s, ParaId:id) {
+    int64:slot = relay para_index(s, id);
+    pass s.paras[slot].level;
+};
+
+pub func:paragraph_flags = uint32(BidiSession->:s, ParaId:id) {
+    int64:slot = relay para_index(s, id);
+    pass s.paras[slot].flags;
+};
+
+func:paragraph_level_runs_body = int64(
+    BidiSession->:s, int64:slot, int64:byte_lo, int64:byte_hi, BidiRun[]:out
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count) || (byte_lo >= byte_hi) || (out.len <= 0i64)) {
+        pass 0i64;
+    }
+    if ((s.paras[slot].flags & PARA_PURE_LTR) != 0u32) {
+        out[0i64] = BidiRun{
+            byte_start: byte_lo,
+            byte_end: byte_hi,
+            level: 0u8,
+            dir: RunDir.Ltr,
+            flags: 0u8
+        };
+        pass 1i64;
+    }
+
+    int64:llen = s.paras[slot].levels.len;
+    int64:clen = s.paras[slot].classes.len;
+    if ((byte_lo < 0i64) || (byte_hi > llen) || (byte_hi > clen)) { pass 0i64; }
+
+    int64:written = 0i64;
+    int64:pos = byte_lo;
+    while ((pos < byte_hi) && (written < out.len)) decreases (byte_hi - pos) {
+        int64:run_start = pos;
+        uint8:first_lb = s.paras[slot].levels[pos];
+        uint8:run_lvl = first_lb & BYTE_LEVEL;
+        bool:is_odd = (run_lvl & 1u8) != 0u8;
+        uint8:run_flags = 0u8;
+
+        while (pos < byte_hi) decreases (byte_hi - pos) {
+            uint8:cb = s.paras[slot].classes[pos];
+            uint8:lb = s.paras[slot].levels[pos];
+            if ((pos > run_start) && ((cb & BYTE_CONT) == 0u8)) {
+                if (((cb & BYTE_SEG_START) != 0u8) || ((lb & BYTE_LEVEL) != run_lvl)) { break; }
+            }
+            if ((cb & BYTE_CONT) == 0u8) {
+                if (is_odd && ((lb & BYTE_MIRRORED) != 0u8)) {
+                    run_flags = run_flags | RUN_HAS_MIRRORED;
+                }
+                uint8:orig = cb & BYTE_CLASS;
+                if ((orig >= CLS_LRE) && (orig <= CLS_PDI)) {
+                    run_flags = run_flags | RUN_HAS_CONTROLS;
+                }
+            }
+            pos = pos +% 1i64;
+        }
+
+        out[written] = BidiRun{
+            byte_start: run_start,
+            byte_end: pos,
+            level: run_lvl,
+            dir: is (is_odd) : RunDir.Rtl : RunDir.Ltr,
+            flags: run_flags
+        };
+        written = written +% 1i64;
+    }
+    pass written;
+};
+
+// PORT-BIDI-07 public entry (implemented in WP-10): writes logical level runs tiling
+// [byte_lo, byte_hi) (pre-L1, breaking at segment boundaries so no line run crosses a
+// paragraph level run) into `out` and returns how many runs were written.
+pub func:paragraph_level_runs = int64(
+    BidiSession->:s, ParaId:id, int64:byte_lo, int64:byte_hi, BidiRun[]:out
+) {
+    int64:slot = relay para_index(s, id);
+    if ((byte_lo > byte_hi)
+        || (!(raw para_boundary(s, slot, byte_lo)))
+        || (!(raw para_boundary(s, slot, byte_hi)))) {
+        fail BidiBadRange;
+    }
+    pass (raw paragraph_level_runs_body(s, slot, byte_lo, byte_hi, out));
+};

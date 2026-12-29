@@ -33,7 +33,11 @@ Agents working in `shaglama/npktext-bidi` MUST enforce these `npkc` (`--extra-pi
 1. **Declarations**: `mod:<name>;` header; `=` and trailing `;` on every `struct`, `enum`, `trait`, and `impl`; **semicolon `;` after every `enum` variant**; `#[derive(Copy)]` on every `enum` embedded in a `#[derive(Copy)]` struct (`D-327` / `NITPICK-TYPE-087`).
 2. **Functions & Error Propagation**: Use `NIL(...)` + `pass NIL;` (never `void`); never declare explicit `Result<T>` return types; unwrap `never fails` calls with `raw fn(...)` and propagate fallible calls with `relay fn(...)`.
 3. **Control Flow & Safety**: Single-variable-per-line declarations; zero implicit integer casts (`=>` widen, `=>!` explicit narrow); `is (c) : a : b` ternaries; qualified `(Enum.Variant)` arms and **`(*) { ... }`** wildcard in `pick` (never `_`); explicit `decreases <expr>` on every `while` loop; **zero recursion**; exhaustive 14-arm `func:failsafe` (`D-179` / `NITPICK-REACH-002`); `exit` only in `main` and `failsafe`; avoid reserved keyword `limit` (use `max_ticks` or `cap`).
-4. **NIKOS Gate**: Run the pipeline `scripts/verify_seed.sh` runs, with the same passes: `opt -passes=sroa,early-cse,correlated-propagation` -> `ikos-pp -opt=basic` -> `ikos-analyzer -d=var-pack-dbm-congruence -a=boa -a=dbz -a=nullity -a=prover`, requiring `0` errors and `0` warnings. A pass covers the entry point analysed with the inputs its harness supplies; it does not model Nitpick traps (`IntOverflow`, `OutOfBounds`, ...), which `npkc --obligations` covers.
+4. **NIKOS Gate**: Run `scripts/verify_nikos.sh PROGRAM [ENTRY]`, requiring `The program is SAFE`: `0` errors, `0` warnings and `0` unproven places.
+   - The script and `nikos_gate.py` come from `npkcompress`; section 2 rule 4 of its blueprint has the passes and what code and harnesses have to do to be provable (tables and buffers of a constant size, unknown bytes and lengths, one call of each form instead of a loop of calls, a function that may refuse split from the one that acts).
+   - Corrected 2026-12-29: this rule used to name the passes of the Phase-0 gate. They analyse `npkc`'s IR as it is, where NIKOS stops at the first `decreases` loop and reports the rest as unreachable, so a harness could pass without its code being analysed. `verify_seed.sh` still prints the Phase-0 counts of the seed, only for comparison.
+   - `tests/nikos_unproven.json` records places that stay unproven, per harness, and the gate refuses any that is not in it. It is empty and should stay so.
+   - A pass covers the entry point analysed with the inputs its harness supplies. It does not model Nitpick traps (`IntOverflow`, `OutOfBounds`, ...), which `npkc --obligations` covers.
 5. **Borrowed Slices**: A slice is a second-class borrow (`TYPE_REFERENCE.md` section 9.2.1): it can be passed down and returned only when rooted at a parameter, and a `BidiSession` cannot keep a caller's slice past the call (`NITPICK-BORROW-002`). So the session copies what it must keep (levels, classes), never the text, and every function that returns a list writes it into a caller-provided slice and returns the count.
 
 ---
@@ -52,6 +56,8 @@ npktext-bidi/
 ├── scripts/
 │   ├── build.sh                         # Out-of-tree --extra-picky=no-wildx static builder
 │   ├── verify_seed.sh                   # Phase-0 seed + -O0/-O2 parity + NIKOS SAFE gate
+│   ├── verify_nikos.sh                  # NIKOS on one entry point of one program
+│   ├── nikos_gate.py                    # IR preparation and verdict for verify_nikos.sh
 │   └── fetch_ucd_18_tests.sh            # Checksum-verified fetcher for Unicode 18.0.0 BidiTest.txt & BidiCharacterTest.txt
 ├── src/
 │   ├── contracts/
@@ -84,6 +90,9 @@ npktext-bidi/
 │       └── bidi_conformance_runner.npk  # Native Nitpick runner for 770,241 BidiTest + 91,707 BidiCharacterTest cases!
 └── tests/
     ├── check_npktext_bidi_plan.py       # Contract, port, and file-ownership checker
+    ├── nikos_gate.py                    # Planted faults for verify_nikos.sh; runs every program in the form the gate analyses
+    ├── npkc_prepared.py                 # npkc whose IR is rewritten that way, for nikos_gate.py
+    ├── nikos_unproven.json              # Places that NIKOS leaves open, per harness (none)
     ├── uax9_reference.py                # WP-03: plain Python transcription of UAX #9 P2..L2, the oracle for every generated test vector
     ├── verify_ucd_conformance.py        # Orchestrates the 861,948 official Unicode 18.0.0 cases, the generated-vector differential and the scaling runs
     ├── trojan_source_suite.py           # CVE-2021-42574 adversarial test suite
@@ -299,7 +308,7 @@ Agents MUST implement every rule below verbatim—zero shortcuts or approximate 
 
 | WP ID | Stage / Track | Model Tier | Owned Paths (Zero Collision) | Ports (`Consumes -> Provides`) | Granular Deliverable & Verification Gate |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `WP-00` | `Stage 0` | `TIER-S` | `nitpick.toml`, `scripts/build.sh`, `scripts/verify_seed.sh`, `scripts/fetch_ucd_18_tests.sh`, `tests/check_npktext_bidi_plan.py` | `NONE -> NONE` | Out-of-tree `npkc --extra-picky=no-wildx` builder, NIKOS gate, SHA-256-pinned Unicode 18.0.0 UCD fetcher (it also checks the row counts of the two conformance files: 770,241 and 91,707 cases), and plan checker (`AT-BIDI-01`, `AT-BIDI-02`). |
+| `WP-00` | `Stage 0` | `TIER-S` | `nitpick.toml`, `scripts/build.sh`, `scripts/verify_seed.sh`, `scripts/verify_nikos.sh`, `scripts/nikos_gate.py`, `scripts/fetch_ucd_18_tests.sh`, `tests/check_npktext_bidi_plan.py`, `tests/nikos_gate.py`, `tests/npkc_prepared.py`, `tests/nikos_unproven.json` | `NONE -> NONE` | Out-of-tree `npkc --extra-picky=no-wildx` builder, NIKOS gate, SHA-256-pinned Unicode 18.0.0 UCD fetcher (it also checks the row counts of the two conformance files: 770,241 and 91,707 cases), and plan checker (`AT-BIDI-01`, `AT-BIDI-02`). |
 | `WP-01` | `Stage 0` | `TIER-M` | `src/contracts/handles.npk`, `src/contracts/bidi_types.npk`, `src/contracts/errors.npk`, `src/session/bidi_session.npk`, `src/seed/npktext_bidi_seed.npk` | `NONE -> PORT-BIDI-01` | 23 `BidiClass` enums, `ParagraphDir`, `BidiRun`, `CaretVisual`, `SpoofFlags`, reusable `BidiSession` arena, and NIKOS-verified Phase-0 seed (`AT-BIDI-01..03`). |
 | `WP-02` | `Stage 0` | `TIER-M` | `src/session/utf8_fastpath.npk` | `PORT-BIDI-01 -> PORT-BIDI-02` | RFC 3629 UTF-8 decoder (strict & WHATWG U+FFFD replacement) + `uint64` SWAR / `simd<uint8,16>` pure-LTR fast-path detector (`AT-BIDI-04`). |
 | `WP-03` | `Stage 1 / Track A` | `TIER-M` | `tools/gen_ucd_bidi_tables.py`, `tests/uax9_reference.py` | `NONE -> NONE` | Deterministic Python 3 compiler generating compact 3-stage RODATA trie from Unicode 18.0.0 `DerivedBidiClass.txt`, `BidiBrackets.txt`, `UnicodeData.txt`, `BidiMirroring.txt`; and a plain, unoptimised Python transcription of UAX #9 `P2..L2` that itself passes 861,948 / 861,948 and is the oracle for every generated vector in `AT-BIDI-07..12` and `AT-BIDI-18` (`AT-BIDI-05`). |
@@ -332,7 +341,7 @@ Timing gates are ratios between two measurements taken on the same machine in th
 | :--- | :--- | :--- |
 | `AT-BIDI-01` | `Stage 0` | `scripts/verify_seed.sh` compiles `src/seed/npktext_bidi_seed.npk` (`--extra-picky=no-wildx`) to zero-libc static ELFs with `-O0 == -O2` exit `0`. |
 | `AT-BIDI-02` | `Stage 0` | `check_npktext_bidi_plan.py` verifies that every path in section 5.2 has one owner (two, in the stated order, for the three shared files), that no track writes another track's paths, and that `BidiClass` has exactly the 23 values of `DerivedBidiClass.txt`. |
-| `AT-BIDI-03` | `Stage 0` | NIKOS (`SROA -> ikos-pp -> ikos-analyzer`) proves `npk.npktext_bidi_seed.nikos_proof_harness` `SAFE` (`0` unsafe checks, `0` warnings). |
+| `AT-BIDI-03` | `Stage 0` | `scripts/verify_nikos.sh` proves `npk.npktext_bidi_seed.nikos_proof_harness` `SAFE` (`0` errors, `0` warnings, `0` unproven places). |
 | `AT-BIDI-04` | `Stage 0` | UTF-8 decoder rejects/replaces all overlong, surrogate (`U+D800..U+DFFF`), and `> U+10FFFF` byte sequences per WHATWG/RFC 3629: on every 1-, 2- and 3-byte sequence and the 4-byte sequences at each range boundary, the replacement-mode result equals Python's `bytes.decode("utf-8", "replace")` code point for code point, with the same byte ranges. Pure-LTR fast path: for ASCII and Latin-1 paragraphs of 1 KiB and 1 MiB the session's retained-byte and scratch-byte counters do not change. |
 | `AT-BIDI-05` | `Stage 1` | Exhaustive sweep of all `1,114,112` Unicode scalar/surrogate codepoints (`0x0000..0x10FFFF`) matches Unicode 18.0.0 `DerivedBidiClass.txt` (including `@missing` unassigned RTL blocks!), `BidiBrackets.txt`, and `BidiMirroring.txt` **100.00%**, with compiled RODATA size `< 24 KiB`. |
 | `AT-BIDI-06` | `Stage 1` | On nested (`FSI` x k then `PDI` x k) and back-to-back (`FSI PDI` x k) inputs, `P2`/`P3` + `X5c` scale linearly: `T(k = 100,000) / T(k = 10,000) <= 12` (median of 9 runs). `P1`: on 40 hand-written slices (separator at the end, in the middle, `CR LF`, `U+2029`, `U+0085`, consecutive separators, segments of both directions) `next_paragraph_break` and the per-segment levels match the reference applied to each segment. |

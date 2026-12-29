@@ -1,7 +1,7 @@
 # npktext_bidi -- the manifest.
 #
 # The schema is the compiler's (nitpick meta/specs/BUILD_REFERENCE.md section 1): a key it does not list is refused by name.
-# `npkg` cannot build a library yet, so `scripts/verify_seed.sh` invokes npkc, llc, opt and ld.lld itself, with
+# `npkg` cannot build a library yet, so `scripts/build.sh` invokes npkc, llc, opt and ld.lld itself, with
 # `--extra-picky=no-wildx` on every compile.
 
 [project]
@@ -35,3 +35,14 @@ lld-flags     = ["-static"]
 name  = "seed"
 stage = "program"
 path  = "src/seed"
+
+# Same solver build and deterministic profile as the Nitpick toolchain.
+# `scripts/build.sh` writes the obligations.
+[verify]
+z3         = true
+z3-version = "4.16.0"
+z3-sha256  = "9a1657b3169fc8e60f1447ab11c0f26c3bae915b020485f19c8e4138c069bc3c"
+z3-options = ["smt.random_seed=0", "sat.random_seed=0", "rlimit=20000000", "lp.dio=false"]
+
+[verify.nikos]
+domain = "var-pack-dbm-congruence"

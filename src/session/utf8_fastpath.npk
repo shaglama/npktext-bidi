@@ -1,0 +1,256 @@
+mod:utf8_fastpath;
+
+// PORT-BIDI-02: RFC 3629 / WHATWG UTF-8 decoder (replacement and strict modes)
+// and uint64 SWAR pure-LTR fast-path scanner. Internal to npktext-bidi.
+use "./bidi_session.npk".*;
+
+pub fixed uint32:UTF8_REPLACEMENT = 65533u32;   // U+FFFD
+
+// High bit of every byte in a 64-bit word (0x8080808080808080, built arithmetically for D-148).
+fixed uint64:ASCII_HIGH_BITS = 101010101010101hexu64 << 7u64;
+
+// Classes that can produce a non-zero level or bidi-control effect under AutoLtr/FixedLtr:
+// R(1), AL(2), AN(6), LRE(14), LRO(15), RLE(16), RLO(17), PDF(18), LRI(19), RLI(20), FSI(21), PDI(22).
+fixed uint32:RTL_OR_CTL_MASK =
+    (1u32 << 1u32) | (1u32 << 2u32) | (1u32 << 6u32)
+  | (1u32 << 14u32) | (1u32 << 15u32) | (1u32 << 16u32) | (1u32 << 17u32) | (1u32 << 18u32)
+  | (1u32 << 19u32) | (1u32 << 20u32) | (1u32 << 21u32) | (1u32 << 22u32);
+
+// One decoded scalar value, or one maximal ill-formed subpart (Unicode 3.9 / WHATWG).
+#[derive(Copy)]
+pub struct:Utf8Step = {
+    uint32:cp;          // scalar value when ok; U+FFFD in replacement mode, 0 in strict mode
+    uint8:len;          // bytes consumed: 1..4 (0 outside src, or on invalid bytes in strict mode)
+    bool:ok;            // true iff the bytes form a well-formed RFC 3629 sequence
+};
+
+pub fixed Utf8Step:UTF8_INVALID = Utf8Step{ cp: 0u32, len: 0u8, ok: false };
+
+// Load 8 bytes as a little-endian uint64 without wild casts; LLVM folds this into one load.
+func:word64 = uint64(fixed uint8[]:w, int64:at) never fails {
+    fixed uint8[]:p = w[at...(at +% 8i64)];
+    pass (p[0i64] => uint64)
+       | ((p[1i64] => uint64) << 8u64)
+       | ((p[2i64] => uint64) << 16u64)
+       | ((p[3i64] => uint64) << 24u64)
+       | ((p[4i64] => uint64) << 32u64)
+       | ((p[5i64] => uint64) << 40u64)
+       | ((p[6i64] => uint64) << 48u64)
+       | ((p[7i64] => uint64) << 56u64);
+};
+
+// Advance past ASCII bytes (< 0x80) from `from` using 32-byte and 8-byte uint64 SWAR.
+func:skip_ascii = int64(fixed uint8[]:src, int64:from) never fails {
+    int64:n = src.len;
+    if (from <= 0i64) {
+        if (from < 0i64) { pass 0i64; }
+    } else if (from >= n) {
+        pass n;
+    }
+    int64:i = from;
+    while (n -% i >= 32i64) decreases (n - i) {
+        fixed uint8[]:w = src[i...(i +% 32i64)];
+        uint64:or_all = (raw word64(w, 0i64)) | (raw word64(w, 8i64))
+                      | (raw word64(w, 16i64)) | (raw word64(w, 24i64));
+        if ((or_all & ASCII_HIGH_BITS) != 0u64) { break; }
+        i = i +% 32i64;
+    }
+    while (n -% i >= 8i64) decreases (n - i) {
+        fixed uint8[]:w = src[i...(i +% 8i64)];
+        if (((raw word64(w, 0i64)) & ASCII_HIGH_BITS) != 0u64) { break; }
+        i = i +% 8i64;
+    }
+    while ((i < n) && (src[i] < 128u8)) decreases (n - i) {
+        i = i +% 1i64;
+    }
+    pass i;
+};
+
+func:is_cont = bool(uint8:b) pure never fails {
+    pass ((b & 192u8) == 128u8);
+};
+
+// Decode one character or one maximal ill-formed subpart at `pos` (WHATWG replacement mode).
+// Matches Python's bytes.decode("utf-8", "replace") in both code points and byte ranges.
+pub func:utf8_decode_next = Utf8Step(fixed uint8[]:src, int64:pos) never fails {
+    if ((pos < 0i64) || (pos >= src.len)) {
+        pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 0u8, ok: false };
+    }
+    fixed uint8[]:tail = src[pos...src.len];
+    int64:rem = tail.len;
+    uint8:b0 = tail[0i64];
+
+    // 1-byte ASCII: 00..7F
+    if (b0 < 128u8) {
+        pass Utf8Step{ cp: b0 => uint32, len: 1u8, ok: true };
+    }
+    // Stray continuation (80..BF) or overlong 2-byte lead (C0..C1)
+    if (b0 < 194u8) {
+        pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 1u8, ok: false };
+    }
+    // 2-byte sequence: C2..DF, 80..BF (U+0080..U+07FF)
+    if (b0 <= 223u8) {
+        if (rem < 2i64) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 1u8, ok: false }; }
+        uint8:b1 = tail[1i64];
+        if (!(raw is_cont(b1))) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 1u8, ok: false }; }
+        uint32:cp = (((b0 & 31u8) => uint32) << 6u32) | ((b1 & 63u8) => uint32);
+        pass Utf8Step{ cp: cp, len: 2u8, ok: true };
+    }
+    // 3-byte sequence: E0..EF (U+0800..U+D7FF, U+E000..U+FFFF)
+    if (b0 <= 239u8) {
+        if (rem < 2i64) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 1u8, ok: false }; }
+        uint8:b1 = tail[1i64];
+        uint8:lo1 = is (b0 == 224u8) : 160u8 : 128u8;   // E0: A0..BF (no overlong)
+        uint8:hi1 = is (b0 == 237u8) : 159u8 : 191u8;   // ED: 80..9F (no surrogates D800..DFFF)
+        if ((b1 < lo1) || (b1 > hi1)) {
+            pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 1u8, ok: false };
+        }
+        if (rem < 3i64) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 2u8, ok: false }; }
+        uint8:b2 = tail[2i64];
+        if (!(raw is_cont(b2))) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 2u8, ok: false }; }
+        uint32:cp = (((b0 & 15u8) => uint32) << 12u32)
+                  | (((b1 & 63u8) => uint32) << 6u32)
+                  | ((b2 & 63u8) => uint32);
+        pass Utf8Step{ cp: cp, len: 3u8, ok: true };
+    }
+    // 4-byte sequence: F0..F4 (U+10000..U+10FFFF)
+    if (b0 <= 244u8) {
+        if (rem < 2i64) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 1u8, ok: false }; }
+        uint8:b1 = tail[1i64];
+        uint8:lo1 = is (b0 == 240u8) : 144u8 : 128u8;   // F0: 90..BF (no overlong)
+        uint8:hi1 = is (b0 == 244u8) : 143u8 : 191u8;   // F4: 80..8F (no > U+10FFFF)
+        if ((b1 < lo1) || (b1 > hi1)) {
+            pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 1u8, ok: false };
+        }
+        if (rem < 3i64) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 2u8, ok: false }; }
+        uint8:b2 = tail[2i64];
+        if (!(raw is_cont(b2))) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 2u8, ok: false }; }
+        if (rem < 4i64) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 3u8, ok: false }; }
+        uint8:b3 = tail[3i64];
+        if (!(raw is_cont(b3))) { pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 3u8, ok: false }; }
+        uint32:cp = (((b0 & 7u8) => uint32) << 18u32)
+                  | (((b1 & 63u8) => uint32) << 12u32)
+                  | (((b2 & 63u8) => uint32) << 6u32)
+                  | ((b3 & 63u8) => uint32);
+        pass Utf8Step{ cp: cp, len: 4u8, ok: true };
+    }
+    // F5..FF: never valid in RFC 3629
+    pass Utf8Step{ cp: UTF8_REPLACEMENT, len: 1u8, ok: false };
+};
+
+// Strict RFC 3629 single-step decoder: returns UTF8_INVALID instead of substituting U+FFFD.
+pub func:utf8_decode_strict = Utf8Step(fixed uint8[]:src, int64:pos) never fails {
+    Utf8Step:step = raw utf8_decode_next(src, pos);
+    if (!step.ok) { pass UTF8_INVALID; }
+    pass step;
+};
+
+// Returns -1 when all of `src` is valid RFC 3629 UTF-8, or the offset of the first ill-formed sequence.
+pub func:utf8_validate_strict = int64(fixed uint8[]:src) never fails {
+    int64:n = src.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (src[i] < 128u8) {
+            int64:next = raw skip_ascii(src, i);
+            if (next <= i) { pass i; }
+            i = next;
+        } else {
+            Utf8Step:step = raw utf8_decode_next(src, i);
+            if (!step.ok) { pass i; }
+            i = i +% (step.len => int64);
+        }
+    }
+    pass -1i64;
+};
+
+// Count code points produced in WHATWG replacement mode (1 per valid scalar or maximal ill-formed subpart).
+pub func:utf8_count_codepoints = int64(fixed uint8[]:src) never fails {
+    int64:n = src.len;
+    int64:i = 0i64;
+    int64:count = 0i64;
+    while (i < n) decreases (n - i) {
+        if (src[i] < 128u8) {
+            int64:next = raw skip_ascii(src, i);
+            if (next <= i) { break; }
+            count = count +% (next -% i);
+            i = next;
+        } else {
+            Utf8Step:step = raw utf8_decode_next(src, i);
+            int64:adv = step.len => int64;
+            if (adv <= 0i64) { break; }
+            count = count +% 1i64;
+            i = i +% adv;
+        }
+    }
+    pass count;
+};
+
+// Scan from `from` past bytes guaranteed pure-LTR without the UCD trie:
+// ASCII (00..7F) and valid 2-byte UTF-8 with lead C2..D5 (U+0080..U+057F; lowest RTL/ctl is U+0590).
+// Returns the first offset that needs decoding / trie lookup, or src.len if the rest is pure-LTR.
+pub func:scan_fast_ltr = int64(fixed uint8[]:src, int64:from) never fails {
+    int64:n = src.len;
+    if (from < 0i64) { pass 0i64; }
+    if (from >= n) { pass n; }
+    int64:i = from;
+    while (i < n) decreases (n - i) {
+        uint8:b0 = src[i];
+        if (b0 < 128u8) {
+            int64:next = raw skip_ascii(src, i);
+            if (next <= i) { pass i; }
+            i = next;
+        } else if ((b0 >= 194u8) && (b0 <= 213u8)) {
+            if (n -% i < 2i64) { pass i; }
+            if (!(raw is_cont(src[i +% 1i64]))) { pass i; }
+            i = i +% 2i64;
+        } else {
+            pass i;
+        }
+    }
+    pass n;
+};
+
+pub func:is_fast_pure_ltr = bool(fixed uint8[]:src) never fails {
+    pass ((raw scan_fast_ltr(src, 0i64)) == src.len);
+};
+
+// Fast pure-LTR bypass for AutoLtr / FixedLtr paragraphs: stores O(1) metadata with zero scratch
+// and zero per-byte buffers. Returns NO_PARA when full analysis (or trie scan) is needed.
+pub func:para_try_fast_ltr = ParaId(BidiSession->:s, fixed uint8[]:src, ParagraphDir:dir) {
+    if ((dir != ParagraphDir.AutoLtr) && (dir != ParagraphDir.FixedLtr)) { pass NO_PARA; }
+    if (!(raw is_fast_pure_ltr(src))) { pass NO_PARA; }
+    pass relay para_open_ltr(s, src.len);
+};
+
+// UAX #9 Bidi_Class=B (Paragraph_Separator) in Unicode 18.0.0:
+// LF (0x0A), CR (0x0D), FS..RS (0x1C..0x1E), NEL (U+0085), Paragraph Separator (U+2029).
+pub func:is_para_break_cp = bool(uint32:cp) pure never fails {
+    pass ((cp == 10u32) || (cp == 13u32)
+       || ((cp >= 28u32) && (cp <= 30u32))
+       || (cp == 133u32) || (cp == 8233u32));
+};
+
+// True when a character of this class rules out the pure-LTR fast path under AutoLtr/FixedLtr.
+pub func:bidi_class_is_rtl_or_ctl = bool(BidiClass:cls) pure never fails {
+    pick (cls) {
+        (BidiClass.R)   { pass true; },
+        (BidiClass.AL)  { pass true; },
+        (BidiClass.AN)  { pass true; },
+        (BidiClass.LRE) { pass true; },
+        (BidiClass.LRO) { pass true; },
+        (BidiClass.RLE) { pass true; },
+        (BidiClass.RLO) { pass true; },
+        (BidiClass.PDF) { pass true; },
+        (BidiClass.LRI) { pass true; },
+        (BidiClass.RLI) { pass true; },
+        (BidiClass.FSI) { pass true; },
+        (BidiClass.PDI) { pass true; },
+        (*)             { pass false; }
+    }
+};
+
+// Same check on the packed byte returned by lookup_bidi_props (PORT-BIDI-03).
+pub func:bidi_props_need_full = bool(uint8:props) pure never fails {
+    uint32:idx = (props & PROP_CLASS) => uint32;
+    pass (((RTL_OR_CTL_MASK >> idx) & 1u32) != 0u32);
+};

@@ -1,0 +1,665 @@
+// WP-02: RFC 3629 / WHATWG UTF-8 decoder (replacement + strict) and pure-LTR fast path (AT-BIDI-04).
+// Arguments:
+//   none            -> NIKOS harnesses, edge tests, SWAR offset sweep, and 1 KiB / 1 MiB session fast-LTR tests
+//   sweep3          -> exhaustive 16,777,216 3-byte UTF-8 sweep streamed as UTF-32-LE to stdout
+//   in_file out_file -> decode arbitrary byte-sequence batch from in_file and write per-step records to out_file
+mod:wp02_utf8;
+
+use "../../src/session/bidi_session.npk".*;
+use "../../src/session/utf8_fastpath.npk".*;
+
+fixed int64:ROOM = 96i64;
+fixed uint32:SEP_CP = 1114110u32;   // U+10FFFE, impossible from any 3-byte UTF-8 sequence
+
+// NIKOS forgets what the bytes are, and they stay as they are: no square leaves 3 mod 7.
+func:veil = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((i * i) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
+    int64:v = n;
+    int64:i = lo;
+    while (i <= hi) decreases (hi - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:veil_dir = ParagraphDir(ParagraphDir:d) never fails {
+    ParagraphDir:v = d;
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        if ((i * i) % 7i64 == 3i64) { v = ParagraphDir.AutoLtr; }
+        if ((i * i) % 7i64 == 5i64) { v = ParagraphDir.FixedLtr; }
+        if ((i * i) % 7i64 == 6i64) { v = ParagraphDir.AutoRtl; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:try_fast_ltr = int32(BidiSession->:s, fixed uint8[]:src, ParagraphDir:dir, ParaId->:id) never fails {
+    Result<ParaId>:r = para_try_fast_ltr(s, src, dir);
+    if (r.is_error) {
+        pick (r.err) {
+            (BidiNoSlot) { pass 2i32; },
+            (*)          { pass 5i32; }
+        }
+    }
+    <-id = r.value;
+    pass 0i32;
+};
+
+func:try_open = int32(BidiSession->:s, int64:bytes, int64:chars, ParaId->:id) never fails {
+    Result<ParaId>:r = para_open(s, bytes, chars);
+    if (r.is_error) { pass 1i32; }
+    <-id = r.value;
+    pass 0i32;
+};
+
+func:try_close = int32(BidiSession->:s, ParaId:id) never fails {
+    Result<NIL>:r = para_close(s, id);
+    if (r.is_error) { pass 1i32; }
+    pass 0i32;
+};
+
+func:slot_of = int64(BidiSession->:s, ParaId:id) never fails {
+    Result<int64>:r = para_index(s, id);
+    if (r.is_error) { pass -1i64; }
+    pass r.value;
+};
+
+func:limits = BidiLimits(int64:para_bytes, int64:scratch, int64:live) pure never fails {
+    pass BidiLimits{ max_para_bytes: para_bytes, max_scratch_bytes: scratch, max_live_paragraphs: live };
+};
+
+// --- NIKOS harnesses (cover every function and every memory access in utf8_fastpath.npk) ---
+
+// Unknown bytes, unknown length (0..96) and unknown offset (-1..97) into the decoders and predicates.
+pub func:nikos_proof_harness = int32() never fails {
+    buffer:buf = buffer_new(ROOM);
+    buf[0i64] = 240u8;
+    buf[1i64] = 159u8;
+    buf[2i64] = 152u8;
+    buf[3i64] = 128u8;
+    drop veil(buf[0i64...ROOM]);
+    int64:n = raw veil_range(4i64, 0i64, ROOM);
+    int64:pos = raw veil_range(0i64, -1i64, ROOM + 1i64);
+    fixed uint8[]:view = buf[0i64...n];
+
+    Utf8Step:s1 = raw utf8_decode_next(view, pos);
+    Utf8Step:s2 = raw utf8_decode_strict(view, pos);
+    if ((s1.ok != s2.ok) || (s1.len > 4u8) || (s2.len > 4u8)) { pass 1i32; }
+    if ((s1.cp != 128512u32) || (s1.len != 4u8) || (!s1.ok)) { pass 2i32; }
+    if (!(raw is_para_break_cp(10u32)) || (raw is_para_break_cp(s1.cp))) { pass 3i32; }
+    if (!(raw bidi_class_is_rtl_or_ctl(BidiClass.R)) || (raw bidi_class_is_rtl_or_ctl(BidiClass.L))) { pass 4i32; }
+    if (!(raw bidi_props_need_full(1u8 | PROP_MIRRORED)) || (raw bidi_props_need_full(0u8))) { pass 5i32; }
+    pass 0i32;
+};
+
+// Unknown bytes, unknown length (0..96) and unknown start (-1..97) into the SWAR scanner, validator and counter.
+pub func:nikos_scan = int32() never fails {
+    buffer:buf = buffer_new(ROOM);
+    int64:k = 0i64;
+    while (k < ROOM) decreases (ROOM - k) {
+        buf[k] = 65u8;
+        k = k + 1i64;
+    }
+    drop veil(buf[0i64...ROOM]);
+    int64:n = raw veil_range(ROOM, 0i64, ROOM);
+    int64:from = raw veil_range(0i64, -1i64, ROOM + 1i64);
+    fixed uint8[]:view = buf[0i64...n];
+
+    int64:stop = raw scan_fast_ltr(view, from);
+    if ((stop < 0i64) || (stop > n) || (stop != ROOM)) { pass 1i32; }
+    if (!(raw is_fast_pure_ltr(view))) { pass 2i32; }
+    if ((raw utf8_validate_strict(view)) != -1i64) { pass 3i32; }
+    if ((raw utf8_count_codepoints(view)) != ROOM) { pass 4i32; }
+    pass 0i32;
+};
+
+// Session integration with unknown bytes, unknown length and unknown direction.
+pub func:nikos_fast_ltr_session = int32() never fails {
+    BidiSession:s = raw session_init(raw limits(64i64, 0i64, 4i64));
+    buffer:buf = buffer_new(ROOM);
+    int64:k = 0i64;
+    while (k < ROOM) decreases (ROOM - k) {
+        buf[k] = 97u8;
+        k = k + 1i64;
+    }
+    drop veil(buf[0i64...ROOM]);
+    int64:n = raw veil_range(ROOM, 0i64, ROOM);
+    ParagraphDir:dir = raw veil_dir(ParagraphDir.AutoLtr);
+    ParaId:id = NO_PARA;
+    if ((raw try_fast_ltr(@s, buf[0i64...n], dir, @id)) != 0i32) { pass 1i32; }
+    if ((id.i == NO_PARA.i) || (s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 2i32; }
+    pass 0i32;
+};
+
+// --- Self-contained unit tests ---
+
+func:test_helpers = int32() never fails {
+    // Exact Unicode 18.0.0 Bidi_Class=B code points across 0..0x110000
+    uint32:cp = 0u32;
+    int64:breaks = 0i64;
+    while (cp <= 1114112u32) decreases (1114113u32 - cp) {
+        bool:want = (cp == 10u32) || (cp == 13u32) || (cp == 28u32) || (cp == 29u32)
+                 || (cp == 30u32) || (cp == 133u32) || (cp == 8233u32);
+        bool:got = raw is_para_break_cp(cp);
+        if (got != want) { pass 10i32; }
+        if (got) { breaks = breaks + 1i64; }
+        cp = cp + 1u32;
+    }
+    if (breaks != 7i64) { pass 11i32; }
+
+    // All 23 BidiClass values and all 256 packed prop bytes
+    BidiClass[23]:classes = [
+        BidiClass.L, BidiClass.R, BidiClass.AL, BidiClass.EN, BidiClass.ES, BidiClass.ET, BidiClass.AN, BidiClass.CS,
+        BidiClass.NSM, BidiClass.BN, BidiClass.B, BidiClass.S, BidiClass.WS, BidiClass.ON, BidiClass.LRE, BidiClass.LRO,
+        BidiClass.RLE, BidiClass.RLO, BidiClass.PDF, BidiClass.LRI, BidiClass.RLI, BidiClass.FSI, BidiClass.PDI
+    ];
+    bool[23]:needs = [
+        false, true, true, false, false, false, true, false,
+        false, false, false, false, false, false, true, true,
+        true, true, true, true, true, true, true
+    ];
+    int64:i = 0i64;
+    while (i < 23i64) decreases (23i64 - i) {
+        if ((raw bidi_class_is_rtl_or_ctl(classes[i])) != needs[i]) { pass 12i32; }
+        uint8:hi = 0u8;
+        while (hi < 8u8) decreases (8u8 - hi) {
+            uint8:props = (i =>! uint8) | (hi << 5u8);
+            if ((raw bidi_props_need_full(props)) != needs[i]) { pass 13i32; }
+            hi = hi + 1u8;
+        }
+        i = i + 1i64;
+    }
+    // Unused class slots 23..31 must return false
+    uint8:u = 23u8;
+    while (u < 32u8) decreases (32u8 - u) {
+        if (raw bidi_props_need_full(u | PROP_MIRRORED | PROP_OPEN | PROP_CLOSE)) { pass 14i32; }
+        u = u + 1u8;
+    }
+    pass 0i32;
+};
+
+func:check_step = bool(fixed uint8[]:src, int64:pos, uint32:cp, uint8:len, bool:ok) never fails {
+    Utf8Step:a = raw utf8_decode_next(src, pos);
+    if ((a.cp != cp) || (a.len != len) || (a.ok != ok)) { pass false; }
+    Utf8Step:b = raw utf8_decode_strict(src, pos);
+    if (ok) {
+        pass ((b.cp == cp) && (b.len == len) && b.ok);
+    }
+    pass ((b.cp == 0u32) && (b.len == 0u8) && (!b.ok));
+};
+
+func:test_decode_edges = int32() never fails {
+    uint8[4]:empty_arr = [0u8, 0u8, 0u8, 0u8];
+    fixed uint8[]:empty = empty_arr[0i64...0i64];
+    if (!(raw check_step(empty, 0i64, UTF8_REPLACEMENT, 0u8, false))) { pass 20i32; }
+    if (!(raw check_step(empty, -1i64, UTF8_REPLACEMENT, 0u8, false))) { pass 21i32; }
+    if (!(raw check_step(empty, 1i64, UTF8_REPLACEMENT, 0u8, false))) { pass 22i32; }
+    if ((raw utf8_validate_strict(empty)) != -1i64) { pass 23i32; }
+    if ((raw utf8_count_codepoints(empty)) != 0i64) { pass 24i32; }
+
+    // Out-of-bounds pos on non-empty slice
+    uint8[2]:ab = [65u8, 66u8];
+    if (!(raw check_step(ab[0i64...2i64], -1i64, UTF8_REPLACEMENT, 0u8, false))) { pass 25i32; }
+    if (!(raw check_step(ab[0i64...2i64], 2i64, UTF8_REPLACEMENT, 0u8, false))) { pass 26i32; }
+    if (!(raw check_step(ab[0i64...2i64], 99i64, UTF8_REPLACEMENT, 0u8, false))) { pass 27i32; }
+
+    // Key RFC 3629 boundaries (valid)
+    uint8[4]:b = [0u8, 0u8, 0u8, 0u8];
+    b[0i64] = 0u8;
+    if (!(raw check_step(b[0i64...1i64], 0i64, 0u32, 1u8, true))) { pass 28i32; }
+    b[0i64] = 127u8;
+    if (!(raw check_step(b[0i64...1i64], 0i64, 127u32, 1u8, true))) { pass 29i32; }
+    b[0i64] = 194u8; b[1i64] = 128u8;
+    if (!(raw check_step(b[0i64...2i64], 0i64, 128u32, 2u8, true))) { pass 30i32; }
+    b[0i64] = 223u8; b[1i64] = 191u8;
+    if (!(raw check_step(b[0i64...2i64], 0i64, 2047u32, 2u8, true))) { pass 31i32; }
+    b[0i64] = 224u8; b[1i64] = 160u8; b[2i64] = 128u8;
+    if (!(raw check_step(b[0i64...3i64], 0i64, 2048u32, 3u8, true))) { pass 32i32; }
+    b[0i64] = 237u8; b[1i64] = 159u8; b[2i64] = 191u8;
+    if (!(raw check_step(b[0i64...3i64], 0i64, 55295u32, 3u8, true))) { pass 33i32; }
+    b[0i64] = 238u8; b[1i64] = 128u8; b[2i64] = 128u8;
+    if (!(raw check_step(b[0i64...3i64], 0i64, 57344u32, 3u8, true))) { pass 34i32; }
+    b[0i64] = 239u8; b[1i64] = 191u8; b[2i64] = 189u8;
+    if (!(raw check_step(b[0i64...3i64], 0i64, UTF8_REPLACEMENT, 3u8, true))) { pass 35i32; }
+    b[0i64] = 239u8; b[1i64] = 191u8; b[2i64] = 191u8;
+    if (!(raw check_step(b[0i64...3i64], 0i64, 65535u32, 3u8, true))) { pass 36i32; }
+    b[0i64] = 240u8; b[1i64] = 144u8; b[2i64] = 128u8; b[3i64] = 128u8;
+    if (!(raw check_step(b[0i64...4i64], 0i64, 65536u32, 4u8, true))) { pass 37i32; }
+    b[0i64] = 244u8; b[1i64] = 143u8; b[2i64] = 191u8; b[3i64] = 191u8;
+    if (!(raw check_step(b[0i64...4i64], 0i64, 1114111u32, 4u8, true))) { pass 38i32; }
+
+    // Overlongs, surrogates, > U+10FFFF, and maximal subparts
+    b[0i64] = 192u8; b[1i64] = 128u8;
+    if (!(raw check_step(b[0i64...2i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 39i32; }
+    b[0i64] = 193u8; b[1i64] = 191u8;
+    if (!(raw check_step(b[0i64...2i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 40i32; }
+    b[0i64] = 224u8; b[1i64] = 159u8; b[2i64] = 191u8;
+    if (!(raw check_step(b[0i64...3i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 41i32; }
+    b[0i64] = 237u8; b[1i64] = 160u8; b[2i64] = 128u8;      // U+D800
+    if (!(raw check_step(b[0i64...3i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 42i32; }
+    b[0i64] = 237u8; b[1i64] = 191u8; b[2i64] = 191u8;      // U+DFFF
+    if (!(raw check_step(b[0i64...3i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 43i32; }
+    b[0i64] = 240u8; b[1i64] = 143u8; b[2i64] = 191u8; b[3i64] = 191u8;   // overlong 4-byte
+    if (!(raw check_step(b[0i64...4i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 44i32; }
+    b[0i64] = 244u8; b[1i64] = 144u8; b[2i64] = 128u8; b[3i64] = 128u8;   // U+110000
+    if (!(raw check_step(b[0i64...4i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 45i32; }
+    b[0i64] = 245u8; b[1i64] = 128u8; b[2i64] = 128u8; b[3i64] = 128u8;
+    if (!(raw check_step(b[0i64...4i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 46i32; }
+
+    // Truncated valid prefixes: maximal subpart lengths 1, 2, 3
+    b[0i64] = 224u8; b[1i64] = 160u8; b[2i64] = 65u8;
+    if (!(raw check_step(b[0i64...2i64], 0i64, UTF8_REPLACEMENT, 2u8, false))) { pass 47i32; }
+    if (!(raw check_step(b[0i64...3i64], 0i64, UTF8_REPLACEMENT, 2u8, false))) { pass 48i32; }
+    b[0i64] = 240u8; b[1i64] = 144u8; b[2i64] = 128u8; b[3i64] = 65u8;
+    if (!(raw check_step(b[0i64...1i64], 0i64, UTF8_REPLACEMENT, 1u8, false))) { pass 49i32; }
+    if (!(raw check_step(b[0i64...2i64], 0i64, UTF8_REPLACEMENT, 2u8, false))) { pass 50i32; }
+    if (!(raw check_step(b[0i64...3i64], 0i64, UTF8_REPLACEMENT, 3u8, false))) { pass 51i32; }
+    if (!(raw check_step(b[0i64...4i64], 0i64, UTF8_REPLACEMENT, 3u8, false))) { pass 52i32; }
+    pass 0i32;
+};
+
+func:test_swar_and_fast_ltr = int32() never fails {
+    buffer:buf = buffer_new(ROOM);
+    int64:i = 0i64;
+    while (i < ROOM) decreases (ROOM - i) {
+        buf[i] = (32i64 + (i % 95i64)) =>! uint8;
+        i = i + 1i64;
+    }
+    if ((raw scan_fast_ltr(buf[0i64...ROOM], 0i64)) != ROOM) { pass 60i32; }
+    if (!(raw is_fast_pure_ltr(buf[0i64...ROOM]))) { pass 61i32; }
+    if ((raw scan_fast_ltr(buf[0i64...ROOM], -5i64)) != 0i64) { pass 62i32; }
+    if ((raw scan_fast_ltr(buf[0i64...ROOM], ROOM)) != ROOM) { pass 63i32; }
+    if ((raw scan_fast_ltr(buf[0i64...ROOM], ROOM + 5i64)) != ROOM) { pass 64i32; }
+
+    // Plant non-LTR / invalid bytes at every offset 0..ROOM-3 to exercise every SWAR lane (32, 8, 1)
+    int64:at = 0i64;
+    while (at <= ROOM - 3i64) decreases (ROOM - at) {
+        int64:k = 0i64;
+        while (k < ROOM) decreases (ROOM - k) { buf[k] = 65u8; k = k + 1i64; }
+        // U+0590 (0xD6 0x90): first RTL code point
+        buf[at] = 214u8; buf[at + 1i64] = 144u8;
+        if ((raw scan_fast_ltr(buf[0i64...ROOM], 0i64)) != at) { pass 65i32; }
+        if (raw is_fast_pure_ltr(buf[0i64...ROOM])) { pass 66i32; }
+        if ((raw utf8_validate_strict(buf[0i64...ROOM])) != -1i64) { pass 67i32; }
+        if ((raw utf8_count_codepoints(buf[0i64...ROOM])) != ROOM - 1i64) { pass 68i32; }
+
+        // Ill-formed C2 followed immediately by U+0590 (0xC2 0xD6 0x90): must stop at `at`, never swallow 0xD6!
+        buf[at] = 194u8; buf[at + 1i64] = 214u8; buf[at + 2i64] = 144u8;
+        if ((raw scan_fast_ltr(buf[0i64...ROOM], 0i64)) != at) { pass 69i32; }
+        if ((raw utf8_validate_strict(buf[0i64...ROOM])) != at) { pass 70i32; }
+        if ((raw utf8_count_codepoints(buf[0i64...ROOM])) != ROOM - 1i64) { pass 71i32; }
+
+        // RLO U+202E (0xE2 0x80 0xAE)
+        buf[at] = 226u8; buf[at + 1i64] = 128u8; buf[at + 2i64] = 174u8;
+        if ((raw scan_fast_ltr(buf[0i64...ROOM], 0i64)) != at) { pass 72i32; }
+        if ((raw utf8_validate_strict(buf[0i64...ROOM])) != -1i64) { pass 73i32; }
+        if ((raw utf8_count_codepoints(buf[0i64...ROOM])) != ROOM - 2i64) { pass 74i32; }
+
+        // Valid Latin-1 'é' (0xC3 0xA9) at `at`: still pure-LTR!
+        buf[at] = 195u8; buf[at + 1i64] = 169u8; buf[at + 2i64] = 65u8;
+        if ((raw scan_fast_ltr(buf[0i64...ROOM], 0i64)) != ROOM) { pass 75i32; }
+        if (!(raw is_fast_pure_ltr(buf[0i64...ROOM]))) { pass 76i32; }
+        if ((raw scan_fast_ltr(buf[0i64...ROOM], at + 1i64)) != at + 1i64) { pass 77i32; }   // mid-character continuation
+        if ((raw utf8_validate_strict(buf[0i64...ROOM])) != -1i64) { pass 78i32; }
+        if ((raw utf8_count_codepoints(buf[0i64...ROOM])) != ROOM - 1i64) { pass 79i32; }
+
+        // Stray high byte 0x80 at `at`
+        buf[at] = 128u8; buf[at + 1i64] = 65u8;
+        if ((raw scan_fast_ltr(buf[0i64...ROOM], 0i64)) != at) { pass 80i32; }
+        if ((raw utf8_validate_strict(buf[0i64...ROOM])) != at) { pass 81i32; }
+        if ((raw utf8_count_codepoints(buf[0i64...ROOM])) != ROOM) { pass 82i32; }
+        at = at + 1i64;
+    }
+
+    // Every valid 2-byte sequence in U+0080..U+057F (C2..D5, 80..BF) must pass fast-LTR; D6..DF must stop at 0.
+    uint8[2]:pair = [0u8, 0u8];
+    int64:lead = 194i64;
+    while (lead <= 223i64) decreases (224i64 - lead) {
+        int64:cont = 0i64;
+        while (cont < 256i64) decreases (256i64 - cont) {
+            pair[0i64] = lead =>! uint8;
+            pair[1i64] = cont =>! uint8;
+            bool:valid_cont = (cont >= 128i64) && (cont <= 191i64);
+            bool:want_fast = (lead <= 213i64) && valid_cont;
+            if ((raw is_fast_pure_ltr(pair[0i64...2i64])) != want_fast) { pass 83i32; }
+            if ((raw scan_fast_ltr(pair[0i64...1i64], 0i64)) != 0i64) { pass 84i32; }
+            cont = cont + 1i64;
+        }
+        lead = lead + 1i64;
+    }
+    pass 0i32;
+};
+
+func:fill_ascii = NIL(uint8[]:dst) never fails {
+    int64:i = 0i64;
+    while (i < dst.len) decreases (dst.len - i) {
+        dst[i] = (i & 127i64) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:fill_latin1 = NIL(uint8[]:dst) never fails {
+    // Alternating ASCII and 2-byte Latin-1 (U+0080..U+00FF, including U+0085 NEL, é, ñ, ÿ)
+    int64:i = 0i64;
+    int64:seq = 0i64;
+    while (i + 2i64 <= dst.len) decreases (dst.len - i) {
+        if ((seq & 3i64) == 0i64) {
+            dst[i] = 65u8;
+            dst[i + 1i64] = 32u8;
+        } else {
+            uint8:cp = (128i64 + (seq & 127i64)) =>! uint8;
+            dst[i] = (192u8 | (cp >> 6u8));
+            dst[i + 1i64] = (128u8 | (cp & 63u8));
+        }
+        i = i + 2i64;
+        seq = seq + 1i64;
+    }
+    if (i < dst.len) { dst[i] = 65u8; }
+    pass NIL;
+};
+
+// AT-BIDI-04: 1 KiB and 1 MiB ASCII and Latin-1 paragraphs leave session retained_bytes and scratch_bytes unchanged.
+func:test_session_fast_ltr = int32() never fails {
+    fixed int64:KIB = 1024i64;
+    fixed int64:MIB = 1048576i64;
+    buffer:ascii_1k = buffer_new(KIB);
+    buffer:latin_1k = buffer_new(KIB);
+    buffer:ascii_1m = buffer_new(MIB);
+    buffer:latin_1m = buffer_new(MIB);
+    drop fill_ascii(ascii_1k[0i64...KIB]);
+    drop fill_latin1(latin_1k[0i64...KIB]);
+    drop fill_ascii(ascii_1m[0i64...MIB]);
+    drop fill_latin1(latin_1m[0i64...MIB]);
+
+    // Strict tiny limits: max_para_bytes = 64, max_scratch_bytes = 0 — pure-LTR must bypass both!
+    BidiSession:s = raw session_init(raw limits(64i64, 0i64, 16i64));
+    ParagraphDir[2]:ltr_dirs = [ParagraphDir.AutoLtr, ParagraphDir.FixedLtr];
+    int64:d = 0i64;
+    while (d < 2i64) decreases (2i64 - d) {
+        ParagraphDir:dir = ltr_dirs[d];
+        ParaId:p1 = NO_PARA;
+        ParaId:p2 = NO_PARA;
+        ParaId:p3 = NO_PARA;
+        ParaId:p4 = NO_PARA;
+        if ((raw try_fast_ltr(@s, ascii_1k[0i64...KIB], dir, @p1)) != 0i32) { pass 90i32; }
+        if ((raw try_fast_ltr(@s, latin_1k[0i64...KIB], dir, @p2)) != 0i32) { pass 91i32; }
+        if ((raw try_fast_ltr(@s, ascii_1m[0i64...MIB], dir, @p3)) != 0i32) { pass 92i32; }
+        if ((raw try_fast_ltr(@s, latin_1m[0i64...MIB], dir, @p4)) != 0i32) { pass 93i32; }
+        if ((p1.i == 0i64) || (p2.i == 0i64) || (p3.i == 0i64) || (p4.i == 0i64)) { pass 94i32; }
+        if ((s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 95i32; }
+        int64:i3 = raw slot_of(@s, p3);
+        int64:i4 = raw slot_of(@s, p4);
+        if ((i3 < 0i64) || (i4 < 0i64)) { pass 96i32; }
+        if ((s.paras[i3].flags != PARA_PURE_LTR) || (s.paras[i3].level != 0u8) || (s.paras[i3].byte_len != MIB)) { pass 97i32; }
+        if ((s.paras[i4].flags != PARA_PURE_LTR) || (s.paras[i4].level != 0u8) || (s.paras[i4].byte_len != MIB)) { pass 98i32; }
+        d = d + 1i64;
+    }
+
+    // AutoRtl and FixedRtl must never take the fast path.
+    int64:live_before = s.live;
+    ParaId:no = NO_PARA;
+    if (((raw try_fast_ltr(@s, ascii_1k[0i64...KIB], ParagraphDir.AutoRtl, @no)) != 0i32) || (no.i != 0i64)) { pass 99i32; }
+    if (((raw try_fast_ltr(@s, latin_1m[0i64...MIB], ParagraphDir.FixedRtl, @no)) != 0i32) || (no.i != 0i64)) { pass 100i32; }
+    if ((s.live != live_before) || (s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 101i32; }
+
+    // Session that already has nonzero retained_bytes and scratch_bytes: pure-LTR must leave both unchanged.
+    BidiSession:busy = raw session_init(BIDI_DEFAULT_LIMITS);
+    ParaId:rtl = NO_PARA;
+    if ((raw try_open(@busy, 200i64, 100i64, @rtl)) != 0i32) { pass 102i32; }
+    int64:ret0 = busy.retained_bytes;
+    int64:scr0 = busy.scratch_bytes;
+    if ((ret0 == 0i64) || (scr0 == 0i64)) { pass 103i32; }
+    ParaId:a1 = NO_PARA;
+    ParaId:l1 = NO_PARA;
+    if (((raw try_fast_ltr(@busy, ascii_1m[0i64...MIB], ParagraphDir.AutoLtr, @a1)) != 0i32) || (a1.i == 0i64)) { pass 104i32; }
+    if (((raw try_fast_ltr(@busy, latin_1m[0i64...MIB], ParagraphDir.FixedLtr, @l1)) != 0i32) || (l1.i == 0i64)) { pass 105i32; }
+    if ((busy.retained_bytes != ret0) || (busy.scratch_bytes != scr0)) { pass 106i32; }
+
+    // Planting a single Hebrew U+0590 at the very end of 1 MiB disables fast-LTR without touching counters.
+    ascii_1m[MIB - 2i64] = 214u8;
+    ascii_1m[MIB - 1i64] = 144u8;
+    if (((raw try_fast_ltr(@busy, ascii_1m[0i64...MIB], ParagraphDir.AutoLtr, @no)) != 0i32) || (no.i != 0i64)) { pass 107i32; }
+    if ((busy.retained_bytes != ret0) || (busy.scratch_bytes != scr0) || (busy.live != 3i64)) { pass 108i32; }
+
+    // Empty paragraph under AutoLtr/FixedLtr takes fast path; under AutoRtl/FixedRtl does not.
+    fixed uint8[]:empty = ascii_1k[0i64...0i64];
+    ParaId:ep = NO_PARA;
+    if (((raw try_fast_ltr(@busy, empty, ParagraphDir.AutoLtr, @ep)) != 0i32) || (ep.i == 0i64)) { pass 109i32; }
+    if (((raw try_fast_ltr(@busy, empty, ParagraphDir.AutoRtl, @no)) != 0i32) || (no.i != 0i64)) { pass 110i32; }
+    if ((busy.retained_bytes != ret0) || (busy.scratch_bytes != scr0)) { pass 111i32; }
+
+    // BidiNoSlot is relayed when live == max_live_paragraphs.
+    BidiSession:full = raw session_init(raw limits(64i64, 0i64, 1i64));
+    ParaId:one = NO_PARA;
+    if (((raw try_fast_ltr(@full, ascii_1k[0i64...KIB], ParagraphDir.AutoLtr, @one)) != 0i32) || (one.i == 0i64)) { pass 112i32; }
+    if ((raw try_fast_ltr(@full, latin_1k[0i64...KIB], ParagraphDir.AutoLtr, @no)) != 2i32) { pass 113i32; }
+    if (((raw try_fast_ltr(@full, ascii_1k[0i64...KIB], ParagraphDir.AutoRtl, @no)) != 0i32) || (no.i != 0i64)) { pass 114i32; }
+    if ((raw try_close(@full, one)) != 0i32) { pass 115i32; }
+    if (((raw try_fast_ltr(@full, latin_1k[0i64...KIB], ParagraphDir.AutoLtr, @one)) != 0i32) || (one.i == 0i64)) { pass 116i32; }
+    pass 0i32;
+};
+
+// --- Streaming / batch modes for wp02_utf8.py differential comparison against CPython ---
+
+func:put_u32_le = NIL(uint8[]:dst, int64:at, uint32:v) never fails {
+    dst[at] = (v & 255u32) =>! uint8;
+    dst[at + 1i64] = ((v >> 8u32) & 255u32) =>! uint8;
+    dst[at + 2i64] = ((v >> 16u32) & 255u32) =>! uint8;
+    dst[at + 3i64] = ((v >> 24u32) & 255u32) =>! uint8;
+    pass NIL;
+};
+
+func:get_u32_le = int64(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => int64)
+       | ((src[at + 1i64] => int64) << 8i64)
+       | ((src[at + 2i64] => int64) << 16i64)
+       | ((src[at + 3i64] => int64) << 24i64);
+};
+
+func:write_all_stdout = bool(fixed uint8[]:view) never fails {
+    fd:out = 1i32 =>! fd;
+    int64:off = 0i64;
+    while (off < view.len) decreases (view.len - off) {
+        fixed uint8[]:chunk = view[off...view.len];
+        Result<int64>:w = write(out, chunk.ptr, chunk.len);
+        if (w.is_error) { pass false; }
+        if (w.value <= 0i64) { pass false; }
+        off = off + w.value;
+    }
+    pass true;
+};
+
+// Exhaustive sweep of all 16,777,216 3-byte sequences:
+// verifies internal invariants (byte-range partition agreement with 2-byte prefix, strict decoder,
+// utf8_validate_strict, utf8_count_codepoints) and streams UTF-32-LE code points separated by U+10FFFE.
+func:run_sweep3 = int32() never fails {
+    // One b0 chunk has 65,536 sequences, each producing at most 3 code points + 1 separator = 4 * 4 = 16 bytes -> 1 MiB.
+    fixed int64:CHUNK_CAP = 1048576i64;
+    buffer:out = buffer_new(CHUNK_CAP);
+    uint8[3]:seq = [0u8, 0u8, 0u8];
+    int64:b0 = 0i64;
+    while (b0 < 256i64) decreases (256i64 - b0) {
+        seq[0i64] = b0 =>! uint8;
+        int64:w = 0i64;
+        int64:b1 = 0i64;
+        while (b1 < 256i64) decreases (256i64 - b1) {
+            seq[1i64] = b1 =>! uint8;
+            uint8:len2_first = (raw utf8_decode_next(seq[0i64...2i64], 0i64)).len;
+            int64:b2 = 0i64;
+            while (b2 < 256i64) decreases (256i64 - b2) {
+                seq[2i64] = b2 =>! uint8;
+                fixed uint8[]:v3 = seq[0i64...3i64];
+                int64:pos = 0i64;
+                int64:steps = 0i64;
+                uint8:first_len = 0u8;
+                int64:first_bad = -1i64;
+                while (pos < 3i64) decreases (3i64 - pos) {
+                    Utf8Step:st = raw utf8_decode_next(v3, pos);
+                    Utf8Step:strict_st = raw utf8_decode_strict(v3, pos);
+                    if (st.len == 0u8) { pass 120i32; }
+                    if (st.ok) {
+                        if ((!strict_st.ok) || (strict_st.cp != st.cp) || (strict_st.len != st.len)) { pass 121i32; }
+                    } else {
+                        if (strict_st.ok || (strict_st.cp != 0u32) || (strict_st.len != 0u8)) { pass 122i32; }
+                        if (first_bad < 0i64) { first_bad = pos; }
+                    }
+                    if (steps == 0i64) { first_len = st.len; }
+                    drop put_u32_le(out[0i64...CHUNK_CAP], w, st.cp);
+                    w = w + 4i64;
+                    pos = pos + (st.len => int64);
+                    steps = steps + 1i64;
+                }
+                if (pos != 3i64) { pass 123i32; }
+                if ((steps == 2i64) && (first_len != len2_first)) { pass 124i32; }
+                if ((raw utf8_validate_strict(v3)) != first_bad) { pass 125i32; }
+                if ((raw utf8_count_codepoints(v3)) != steps) { pass 126i32; }
+                drop put_u32_le(out[0i64...CHUNK_CAP], w, SEP_CP);
+                w = w + 4i64;
+                b2 = b2 + 1i64;
+            }
+            b1 = b1 + 1i64;
+        }
+        if (!(raw write_all_stdout(out[0i64...w]))) { pass 127i32; }
+        b0 = b0 + 1i64;
+    }
+    pass 0i32;
+};
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    fixed uint8[]:raw_bytes = string_bytes(rd.value);
+    buffer:b = buffer_new(raw_bytes.len);
+    int64:i = 0i64;
+    while (i < raw_bytes.len) decreases (raw_bytes.len - i) {
+        b[i] = raw_bytes[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+// Batch decoder for wp02_utf8.py:
+// Input:  u32 count, then count * (u8 len, len bytes).
+// Output: count * (i32 strict_pos, u8 fast_stop, u8 step_count, step_count * (u32 cp, u8 start, u8 end, u8 ok)).
+func:run_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 130i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw get_u32_le(blob, 0i64);
+    int64:at = 4i64;
+    int64:max_out = 0i64;
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        if (at >= blob.len) { pass 131i32; }
+        int64:len = blob[at] => int64;
+        at = at + 1i64 + len;
+        if (at > blob.len) { pass 132i32; }
+        max_out = max_out + 6i64 + (7i64 * len);
+        c = c + 1i64;
+    }
+    if (at != blob.len) { pass 133i32; }
+
+    buffer:out = buffer_new(is (max_out > 0i64) : max_out : 1i64);
+    uint8[]:dst = out[0i64...out.len];
+    int64:w = 0i64;
+    at = 4i64;
+    c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:len = blob[at] => int64;
+        at = at + 1i64;
+        fixed uint8[]:src = blob[at...(at + len)];
+        at = at + len;
+
+        int64:strict_pos = raw utf8_validate_strict(src);
+        int64:fast_stop = raw scan_fast_ltr(src, 0i64);
+        int64:cp_count = raw utf8_count_codepoints(src);
+        drop put_u32_le(dst, w, (strict_pos =>! int32) =>! uint32);
+        dst[w + 4i64] = fast_stop =>! uint8;
+        int64:cnt_at = w + 5i64;
+        w = w + 6i64;
+
+        int64:pos = 0i64;
+        int64:steps = 0i64;
+        while (pos < len) decreases (len - pos) {
+            Utf8Step:st = raw utf8_decode_next(src, pos);
+            Utf8Step:strict_st = raw utf8_decode_strict(src, pos);
+            if (st.len == 0u8) { pass 134i32; }
+            if (st.ok) {
+                if ((!strict_st.ok) || (strict_st.cp != st.cp) || (strict_st.len != st.len)) { pass 135i32; }
+            } else {
+                if (strict_st.ok || (strict_st.cp != 0u32) || (strict_st.len != 0u8)) { pass 136i32; }
+            }
+            int64:end_pos = pos + (st.len => int64);
+            if (end_pos > len) { pass 137i32; }
+            drop put_u32_le(dst, w, st.cp);
+            dst[w + 4i64] = pos =>! uint8;
+            dst[w + 5i64] = end_pos =>! uint8;
+            dst[w + 6i64] = is (st.ok) : 1u8 : 0u8;
+            w = w + 7i64;
+            pos = end_pos;
+            steps = steps + 1i64;
+        }
+        if (steps != cp_count) { pass 138i32; }
+        dst[cnt_at] = steps =>! uint8;
+        c = c + 1i64;
+    }
+
+    fixed uint8[]:written = out[0i64...w];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(written.ptr, written.len));
+    if (wr.is_error) { pass 139i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { exit (raw run_sweep3()); }
+    if (argv.len == 3i64) { exit (raw run_cases(argv[1i64], argv[2i64])); }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw nikos_scan();
+    if (rc != 0i32) { exit rc; }
+    rc = raw nikos_fast_ltr_session();
+    if (rc != 0i32) { exit rc; }
+    rc = raw test_helpers();
+    if (rc != 0i32) { exit rc; }
+    rc = raw test_decode_edges();
+    if (rc != 0i32) { exit rc; }
+    rc = raw test_swar_and_fast_ltr();
+    if (rc != 0i32) { exit rc; }
+    exit (raw test_session_fast_ltr());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (BidiParaTooLong)   { exit 1i32; },
+        (BidiNoSlot)        { exit 1i32; },
+        (BidiStaleHandle)   { exit 1i32; },
+        (BidiBadRange)      { exit 1i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

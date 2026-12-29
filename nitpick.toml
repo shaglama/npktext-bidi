@@ -56,6 +56,11 @@ name  = "wp05"
 stage = "program"
 path  = "tests/wp05_p1_p3"
 
+[[test]]
+name  = "wp06"
+stage = "program"
+path  = "tests/wp06_x1_x8"
+
 # Same solver build and deterministic profile as the Nitpick toolchain.
 # `scripts/build.sh` writes the obligations.
 [verify]

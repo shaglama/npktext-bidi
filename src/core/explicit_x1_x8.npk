@@ -1,0 +1,212 @@
+mod:explicit_x1_x8;
+
+// WP-06 (Track B, PORT-BIDI-04): 127-slot DirStatusStack and exact UAX #9 X1..X8
+// explicit embedding/override/isolate state machine with zero-cost security bitflags.
+pub use "./paragraph_p1_p3.npk".*;
+use "../session/bidi_session.npk".*;
+
+pub fixed int64:UAX9_STATUS_STACK_CAP = 127i64;
+fixed uint8:MAX_DEPTH_U8 = 125u8;
+
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_BN  = 9u8;
+fixed uint8:CLS_B   = 10u8;
+fixed uint8:CLS_LRE = 14u8;
+fixed uint8:CLS_LRO = 15u8;
+fixed uint8:CLS_RLE = 16u8;
+fixed uint8:CLS_RLO = 17u8;
+fixed uint8:CLS_PDF = 18u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_RLI = 20u8;
+fixed uint8:CLS_FSI = 21u8;
+fixed uint8:CLS_PDI = 22u8;
+
+#[derive(Copy)]
+pub enum:OverrideStatus = {
+    Neutral;
+    ForceLtr;
+    ForceRtl;
+};
+
+#[derive(Copy)]
+pub struct:DirStatusEntry = {
+    uint8:level;
+    OverrideStatus:override_mode;
+    bool:is_isolate;
+};
+
+// UAX #9 BD3 / X2..X5: least odd level greater than `lvl` (`(lvl + 1) | 1`).
+// For lvl = 124 returns 125; for lvl = 125 returns 127 (> UAX9_MAX_DEPTH, triggers overflow).
+pub func:next_odd_level = uint8(uint8:lvl) pure never fails {
+    int64:v = lvl => int64;
+    if (v > 125i64) { v = 125i64; }
+    pass (((v + 1i64) | 1i64) =>! uint8);
+};
+
+// UAX #9 BD3 / X2..X5: least even level greater than `lvl` (`(lvl + 2) & ~1`).
+// For lvl = 123 returns 124; for lvl = 124 or 125 returns 126 (> UAX9_MAX_DEPTH, triggers overflow).
+pub func:next_even_level = uint8(uint8:lvl) pure never fails {
+    int64:v = lvl => int64;
+    if (v > 125i64) { v = 125i64; }
+    pass (((v + 2i64) & (~1i64)) =>! uint8);
+};
+
+func:apply_override = uint8(uint8:orig_cls, OverrideStatus:ovr) pure never fails {
+    pick (ovr) {
+        (OverrideStatus.ForceLtr) { pass CLS_L; },
+        (OverrideStatus.ForceRtl) { pass CLS_R; },
+        (OverrideStatus.Neutral)  { pass orig_cls; }
+    }
+};
+
+// UAX #9 X1..X8 over `chars[0..n]` using pre-linked isolate pairs `link[0..n]` (from `link_isolates`).
+// Writes each character's post-X8 `level` and overridden `kind` in place, and returns the
+// PARA_HAS_CONTROLS / SPOOF_* security flags observed during the pass.
+pub func:resolve_explicit_x1_x8 = uint32(
+    CharSlot[]:chars, fixed int32[]:link, uint8:para_level
+) never fails {
+    int64:n = chars.len;
+    if ((n <= 0i64) || (link.len < n)) { pass 0u32; }
+
+    uint8:base_lvl = is ((para_level & 1u8) != 0u8) : 1u8 : 0u8;
+    DirStatusEntry[127]:status_stack = [];
+    status_stack[0i64] = DirStatusEntry{
+        level: base_lvl,
+        override_mode: OverrideStatus.Neutral,
+        is_isolate: false
+    };
+    int64:top = 0i64;
+    int64:overflow_isolate = 0i64;
+    int64:overflow_embedding = 0i64;
+    int64:valid_isolate = 0i64;
+    int64:live_embeddings = 0i64;
+    uint32:flags = 0u32;
+
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:orig = chars[i].props & PROP_CLASS;
+        DirStatusEntry:cur = status_stack[top];
+
+        if ((orig == CLS_RLE) || (orig == CLS_LRE) || (orig == CLS_RLO) || (orig == CLS_LRO)) {
+            // X2..X5: explicit embeddings & overrides (marked removed at X9).
+            flags = flags | PARA_HAS_CONTROLS;
+            if ((orig == CLS_RLO) || (orig == CLS_LRO)) {
+                flags = flags | SPOOF_EXPLICIT_OVERRIDE;
+            }
+            chars[i].level = cur.level;
+            chars[i].kind = orig;
+            uint8:new_lvl = is ((orig == CLS_RLE) || (orig == CLS_RLO))
+                : (raw next_odd_level(cur.level))
+                : (raw next_even_level(cur.level));
+            OverrideStatus:new_ovr = is (orig == CLS_RLO)
+                : OverrideStatus.ForceRtl
+                : (is (orig == CLS_LRO) : OverrideStatus.ForceLtr : OverrideStatus.Neutral);
+            if ((new_lvl <= MAX_DEPTH_U8) && (overflow_isolate == 0i64)
+                && (overflow_embedding == 0i64) && (top +% 1i64 < UAX9_STATUS_STACK_CAP)) {
+                top = top +% 1i64;
+                status_stack[top] = DirStatusEntry{
+                    level: new_lvl,
+                    override_mode: new_ovr,
+                    is_isolate: false
+                };
+                live_embeddings = live_embeddings +% 1i64;
+            } else if (overflow_isolate == 0i64) {
+                overflow_embedding = overflow_embedding +% 1i64;
+                live_embeddings = live_embeddings +% 1i64;
+            }
+        } else if ((orig == CLS_RLI) || (orig == CLS_LRI) || (orig == CLS_FSI)) {
+            // X5a..X5c: explicit isolates (initiator itself gets current level & override).
+            flags = flags | PARA_HAS_CONTROLS;
+            chars[i].level = cur.level;
+            chars[i].kind = raw apply_override(orig, cur.override_mode);
+            bool:eff_rtl = (orig == CLS_RLI)
+                || ((orig == CLS_FSI) && ((raw resolve_fsi_level(chars, link, i)) == 1u8));
+            uint8:new_lvl = is (eff_rtl)
+                : (raw next_odd_level(cur.level))
+                : (raw next_even_level(cur.level));
+            if ((new_lvl <= MAX_DEPTH_U8) && (overflow_isolate == 0i64)
+                && (overflow_embedding == 0i64) && (top +% 1i64 < UAX9_STATUS_STACK_CAP)) {
+                valid_isolate = valid_isolate +% 1i64;
+                top = top +% 1i64;
+                status_stack[top] = DirStatusEntry{
+                    level: new_lvl,
+                    override_mode: OverrideStatus.Neutral,
+                    is_isolate: true
+                };
+            } else {
+                overflow_isolate = overflow_isolate +% 1i64;
+            }
+        } else if (orig == CLS_PDI) {
+            // X6a: pop directional isolate, then assign PDI the new top level & override.
+            flags = flags | PARA_HAS_CONTROLS;
+            if (overflow_isolate > 0i64) {
+                overflow_isolate = overflow_isolate -% 1i64;
+            } else if (valid_isolate == 0i64) {
+                flags = flags | SPOOF_STRAY_POP;
+            } else {
+                if (overflow_embedding > 0i64) {
+                    flags = flags | SPOOF_UNCLOSED_OVERRIDE;
+                    live_embeddings = is (live_embeddings > overflow_embedding)
+                        : (live_embeddings -% overflow_embedding) : 0i64;
+                    overflow_embedding = 0i64;
+                }
+                while ((top > 0i64) && (!status_stack[top].is_isolate)) decreases top {
+                    flags = flags | SPOOF_UNCLOSED_OVERRIDE;
+                    if (live_embeddings > 0i64) { live_embeddings = live_embeddings -% 1i64; }
+                    top = top -% 1i64;
+                }
+                if (top > 0i64) { top = top -% 1i64; }
+                valid_isolate = valid_isolate -% 1i64;
+            }
+            DirStatusEntry:after = status_stack[top];
+            chars[i].level = after.level;
+            chars[i].kind = raw apply_override(orig, after.override_mode);
+        } else if (orig == CLS_PDF) {
+            // X7: terminate directional embedding or override (never pops an isolate or under overflow_isolate).
+            flags = flags | PARA_HAS_CONTROLS;
+            chars[i].level = cur.level;
+            chars[i].kind = orig;
+            if (overflow_isolate > 0i64) {
+                // Intentionally ignored per UAX #9 X7.
+            } else if (overflow_embedding > 0i64) {
+                overflow_embedding = overflow_embedding -% 1i64;
+                if (live_embeddings > 0i64) { live_embeddings = live_embeddings -% 1i64; }
+            } else if ((!cur.is_isolate) && (top >= 1i64)) {
+                top = top -% 1i64;
+                if (live_embeddings > 0i64) { live_embeddings = live_embeddings -% 1i64; }
+            } else {
+                flags = flags | SPOOF_STRAY_POP;
+            }
+        } else if (orig == CLS_B) {
+            // X8: paragraph separator resets stack and counters.
+            if (live_embeddings > 0i64) { flags = flags | SPOOF_UNCLOSED_OVERRIDE; }
+            if ((valid_isolate > 0i64) || (overflow_isolate > 0i64)) { flags = flags | SPOOF_UNCLOSED_ISOLATE; }
+            chars[i].level = base_lvl;
+            chars[i].kind = orig;
+            top = 0i64;
+            status_stack[0i64] = DirStatusEntry{
+                level: base_lvl,
+                override_mode: OverrideStatus.Neutral,
+                is_isolate: false
+            };
+            overflow_isolate = 0i64;
+            overflow_embedding = 0i64;
+            valid_isolate = 0i64;
+            live_embeddings = 0i64;
+        } else if (orig == CLS_BN) {
+            // BN is skipped by X6 and removed at X9.
+            chars[i].level = cur.level;
+            chars[i].kind = orig;
+        } else {
+            // X6: all other types receive top level and override status.
+            chars[i].level = cur.level;
+            chars[i].kind = raw apply_override(orig, cur.override_mode);
+        }
+        i = i +% 1i64;
+    }
+
+    if (live_embeddings > 0i64) { flags = flags | SPOOF_UNCLOSED_OVERRIDE; }
+    if ((valid_isolate > 0i64) || (overflow_isolate > 0i64)) { flags = flags | SPOOF_UNCLOSED_ISOLATE; }
+    pass flags;
+};

@@ -23,6 +23,12 @@
     ],
     "unproven": {}
   },
+  "wp09_n0_n2": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
+  },
   "wp15_trojan": {
     "domains": [
       "interval"

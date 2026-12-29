@@ -1,0 +1,260 @@
+mod:brackets_n0_n2;
+
+// WP-09 (Track B, part of PORT-BIDI-06): UAX #9 rev 52 BD16 63-slot per-IRS Paired
+// Bracket Algorithm (canonical equivalence + empty pair list on stack overflow), O(N) N0
+// with precomputed strong prefix counts and NSM follower propagation, and N1/N2 neutrals.
+use "../session/bidi_session.npk".*;
+use "../session/utf8_fastpath.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+use "./weak_w1_w7.npk".*;
+
+// UAX #9 BD16 (rev 52): maximum paired-bracket stack depth per Isolating Run Sequence.
+pub fixed int64:UAX9_MAX_BRACKET_DEPTH = 63i64;
+
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_EN  = 3u8;
+fixed uint8:CLS_AN  = 6u8;
+fixed uint8:CLS_NSM = 8u8;
+fixed uint8:CLS_B   = 10u8;
+fixed uint8:CLS_ON  = 13u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_PDI = 22u8;
+
+fixed uint8:STRONG_NONE = 255u8;
+
+#[derive(Copy)]
+struct:BracketOpenSlot = {
+    int32:irs_pos;
+    int32:canon_open;
+};
+
+// UAX #9 N0/N1 strong direction: L -> L, {R, EN, AN} -> R, everything else -> STRONG_NONE.
+func:strong_n_dir = uint8(uint8:cls) pure never fails {
+    if (cls == CLS_L) { pass CLS_L; }
+    if ((cls == CLS_R) || (cls == CLS_EN) || (cls == CLS_AN)) { pass CLS_R; }
+    pass STRONG_NONE;
+};
+
+// UAX #9 N1/N2 neutral & isolate formatting types (NI): B, S, WS, ON, LRI, RLI, FSI, PDI.
+func:is_ni_cls = bool(uint8:cls) pure never fails {
+    pass (((cls >= CLS_B) && (cls <= CLS_ON)) || ((cls >= CLS_LRI) && (cls <= CLS_PDI)));
+};
+
+// Populates `link[i]` with each bracket character's BD16 canonical opening code point.
+// Only touches slots with PROP_OPEN or PROP_CLOSE (always class ON), so isolate-initiator
+// PDI indices already stored in `link[]` by `link_isolates` are never disturbed.
+pub func:populate_bracket_links = NIL(
+    fixed uint8[]:utf8, fixed CharSlot[]:chars, int32[]:link
+) never fails {
+    int64:n = chars.len;
+    int64:ulen = utf8.len;
+    if ((n <= 0i64) || (link.len < n)) { pass NIL; }
+    int64:boff = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:props = chars[i].props;
+        if (((props & (PROP_OPEN | PROP_CLOSE)) != 0u8) && (boff < ulen)) {
+            Utf8Step:st = raw utf8_decode_next(utf8, boff);
+            link[i] = (raw lookup_canonical_bracket_open(st.cp)) =>! int32;
+        }
+        boff = boff +% (chars[i].len => int64);
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// N0 helper: sets the bracket at IRS position `bpos` to `resolved` (L or R) and propagates
+// `resolved` to any immediately following characters in the IRS whose ORIGINAL BidiClass
+// (before W1) was NSM. Because `seq` already omits X9-removed characters, intervening BN
+// characters are transparently bridged.
+func:apply_n0_bracket_and_nsm = NIL(
+    CharSlot[]:chars, fixed int32[]:seq, int64:bpos, uint8:resolved
+) never fails {
+    int64:n = chars.len;
+    int64:m = seq.len;
+    if ((bpos < 0i64) || (bpos >= m)) { pass NIL; }
+    int64:bi = seq[bpos] => int64;
+    if ((bi >= 0i64) && (bi < n)) {
+        chars[bi].kind = resolved;
+    }
+    int64:j = bpos +% 1i64;
+    while (j < m) decreases (m - j) {
+        int64:ji = seq[j] => int64;
+        if ((ji < 0i64) || (ji >= n)) { break; }
+        if ((chars[ji].props & PROP_CLASS) != CLS_NSM) { break; }
+        chars[ji].kind = resolved;
+        j = j +% 1i64;
+    }
+    pass NIL;
+};
+
+// UAX #9 rev 52 BD16 + N0 + N1 + N2 in place on `chars[].kind` for one Isolating Run
+// Sequence `seq[0..m]`. Caller supplies scratch slices `pair[0..m]`, `strong_l[0..m+1]`,
+// and `strong_r[0..m+1]` (only positions 0..m are touched so total work across all IRSes
+// in a paragraph stays strictly O(N)).
+pub func:resolve_neutrals_n0_n2 = NIL(
+    CharSlot[]:chars,
+    fixed int32[]:link,
+    fixed int32[]:seq,
+    uint8:irs_level,
+    uint8:sos,
+    uint8:eos,
+    int32[]:pair,
+    int32[]:strong_l,
+    int32[]:strong_r
+) never fails {
+    int64:n = chars.len;
+    int64:m = seq.len;
+    if ((n <= 0i64) || (m <= 0i64) || (link.len < n)
+        || (pair.len < m) || (strong_l.len <= m) || (strong_r.len <= m)) {
+        pass NIL;
+    }
+    uint8:emb_dir = raw level_dir_class(irs_level);
+    uint8:opp_dir = is (emb_dir == CLS_L) : CLS_R : CLS_L;
+    uint8:sos_cls = is (sos == CLS_R) : CLS_R : CLS_L;
+    uint8:eos_cls = is (eos == CLS_R) : CLS_R : CLS_L;
+
+    // 1. BD16: 63-slot per-IRS Paired Bracket Algorithm.
+    // Initialize `pair[0..m]` to -1 so walking upward visits pairs sorted by opener with no sort.
+    int64:k = 0i64;
+    while (k < m) decreases (m - k) {
+        pair[k] = -1i32;
+        k = k +% 1i64;
+    }
+
+    BracketOpenSlot[63]:bracket_stack = [];
+    int64:btop = 0i64;
+    int64:pair_count = 0i64;
+    bool:overflowed = false;
+
+    k = 0i64;
+    while (k < m) decreases (m - k) {
+        int64:idx = seq[k] => int64;
+        if ((idx >= 0i64) && (idx < n) && (chars[idx].kind == CLS_ON)) {
+            uint8:props = chars[idx].props;
+            if ((props & PROP_OPEN) != 0u8) {
+                if (btop >= UAX9_MAX_BRACKET_DEPTH) {
+                    // UAX #9 rev 52 BD16: stop processing and return an empty pair list for this IRS.
+                    overflowed = true;
+                    break;
+                }
+                bracket_stack[btop] = BracketOpenSlot{
+                    irs_pos: k =>! int32,
+                    canon_open: link[idx]
+                };
+                btop = btop +% 1i64;
+            } else if ((props & PROP_CLOSE) != 0u8) {
+                int32:want = link[idx];
+                int64:s = btop -% 1i64;
+                while (s >= 0i64) decreases (s + 1i64) {
+                    if (bracket_stack[s].canon_open == want) {
+                        int64:open_k = bracket_stack[s].irs_pos => int64;
+                        if ((open_k >= 0i64) && (open_k < m)) {
+                            pair[open_k] = k =>! int32;
+                            pair_count = pair_count +% 1i64;
+                        }
+                        btop = s;
+                        break;
+                    }
+                    s = s -% 1i64;
+                }
+            }
+        }
+        k = k +% 1i64;
+    }
+
+    // 2. N0: resolve paired brackets in ascending opener order using O(1) interior prefix counts.
+    if ((!overflowed) && (pair_count > 0i64)) {
+        strong_l[0i64] = 0i32;
+        strong_r[0i64] = 0i32;
+        k = 0i64;
+        while (k < m) decreases (m - k) {
+            int32:add_l = 0i32;
+            int32:add_r = 0i32;
+            int64:idx = seq[k] => int64;
+            if ((idx >= 0i64) && (idx < n)) {
+                uint8:sd = raw strong_n_dir(chars[idx].kind);
+                if (sd == CLS_L) { add_l = 1i32; }
+                else if (sd == CLS_R) { add_r = 1i32; }
+            }
+            strong_l[k +% 1i64] = strong_l[k] +% add_l;
+            strong_r[k +% 1i64] = strong_r[k] +% add_r;
+            k = k +% 1i64;
+        }
+
+        int64:open_pos = 0i64;
+        while (open_pos < m) decreases (m - open_pos) {
+            int64:close_pos = pair[open_pos] => int64;
+            if ((close_pos > open_pos) && (close_pos < m)) {
+                int64:in_lo = open_pos +% 1i64;
+                int32:cnt_l = strong_l[close_pos] -% strong_l[in_lo];
+                int32:cnt_r = strong_r[close_pos] -% strong_r[in_lo];
+                bool:has_e = is (emb_dir == CLS_L) : (cnt_l > 0i32) : (cnt_r > 0i32);
+                bool:has_o = is (opp_dir == CLS_L) : (cnt_l > 0i32) : (cnt_r > 0i32);
+
+                uint8:resolved = STRONG_NONE;
+                if (has_e) {
+                    resolved = emb_dir;
+                } else if (has_o) {
+                    // Disjoint O(1)-amortized backward search: sees earlier pairs' resolved brackets.
+                    uint8:prev_strong = sos_cls;
+                    int64:j = open_pos -% 1i64;
+                    while (j >= 0i64) decreases (j + 1i64) {
+                        int64:ji = seq[j] => int64;
+                        if ((ji >= 0i64) && (ji < n)) {
+                            uint8:d = raw strong_n_dir(chars[ji].kind);
+                            if (d != STRONG_NONE) {
+                                prev_strong = d;
+                                break;
+                            }
+                        }
+                        j = j -% 1i64;
+                    }
+                    resolved = is (prev_strong == opp_dir) : opp_dir : emb_dir;
+                }
+
+                if (resolved != STRONG_NONE) {
+                    drop apply_n0_bracket_and_nsm(chars, seq, open_pos, resolved);
+                    drop apply_n0_bracket_and_nsm(chars, seq, close_pos, resolved);
+                }
+            }
+            open_pos = open_pos +% 1i64;
+        }
+    }
+
+    // 3. N1 & N2: resolve maximal contiguous NI runs bounded by matching strong dirs (else emb_dir).
+    k = 0i64;
+    while (k < m) decreases (m - k) {
+        int64:idx = seq[k] => int64;
+        if ((idx < 0i64) || (idx >= n) || (!(raw is_ni_cls(chars[idx].kind)))) {
+            k = k +% 1i64;
+        } else {
+            int64:stop = k +% 1i64;
+            while (stop < m) decreases (m - stop) {
+                int64:si = seq[stop] => int64;
+                if ((si < 0i64) || (si >= n) || (!(raw is_ni_cls(chars[si].kind)))) { break; }
+                stop = stop +% 1i64;
+            }
+            uint8:left_dir = sos_cls;
+            if (k > 0i64) {
+                int64:pi = seq[k -% 1i64] => int64;
+                left_dir = is ((pi >= 0i64) && (pi < n)) : (raw strong_n_dir(chars[pi].kind)) : STRONG_NONE;
+            }
+            uint8:right_dir = eos_cls;
+            if (stop < m) {
+                int64:ni = seq[stop] => int64;
+                right_dir = is ((ni >= 0i64) && (ni < n)) : (raw strong_n_dir(chars[ni].kind)) : STRONG_NONE;
+            }
+            uint8:fill = is ((left_dir != STRONG_NONE) && (left_dir == right_dir)) : left_dir : emb_dir;
+            int64:j = k;
+            while (j < stop) decreases (stop - j) {
+                int64:ji = seq[j] => int64;
+                if ((ji >= 0i64) && (ji < n)) { chars[ji].kind = fill; }
+                j = j +% 1i64;
+            }
+            k = stop;
+        }
+    }
+    pass NIL;
+};

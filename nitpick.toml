@@ -36,6 +36,11 @@ name  = "seed"
 stage = "program"
 path  = "src/seed"
 
+[[test]]
+name  = "wp01"
+stage = "program"
+path  = "tests/wp01_session"
+
 # Same solver build and deterministic profile as the Nitpick toolchain.
 # `scripts/build.sh` writes the obligations.
 [verify]

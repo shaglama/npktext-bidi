@@ -1,0 +1,248 @@
+mod:bidi_session;
+
+// What a session keeps between calls: the analysed paragraphs, the arrays that
+// analysis works in, and the current line. No rule of UAX #9 is here.
+pub use "../contracts/handles.npk".*;
+pub use "../contracts/bidi_types.npk".*;
+pub use "../contracts/errors.npk".*;
+
+fixed int64:MOST_PARA_BYTES = 2147483646i64;    // positions, and one past the last, fit in an int32
+fixed int64:MOST_LIVE = 2147483647i64;
+fixed int64:GENERATION = 4294967296i64;         // one step of the high half of a ParaId
+fixed int64:LAST_GENERATION = 2147483647i64;
+
+// One character while its paragraph is analysed.
+#[derive(Copy)]
+pub struct:CharSlot = {
+    uint8:props;        // lookup_bidi_props, so the original class
+    uint8:kind;         // the BidiClass that the rules have made of it
+    uint8:level;
+    uint8:len;          // its bytes in the text, 1..4
+};
+pub fixed uint8:LEVEL_REMOVED = 255u8;          // CharSlot.level after X9
+
+// Six arrays of one length, with an entry more than there are characters. Their contents
+// last until the next call. A line is put in order when no analysis is running, so
+// it works in the same arrays: any line of a paragraph that could be analysed fits.
+pub struct:BidiScratch = {
+    List<CharSlot>:chars;
+    List<int32>:link;           // of an isolate initiator its PDI, of a bracket its canonical opening bracket
+    List<int32>:order;          // the isolating run sequences, as positions in `chars`
+    List<int32>:pair;           // of an opening bracket in `order` the closing one
+    List<int32>:strong_l;       // N0's counts of the strong types before a position
+    List<int32>:strong_r;
+};
+pub fixed int64:SCRATCH_ENTRY_BYTES = 24i64;
+fixed int64:LEAST_ENTRIES = 64i64;
+
+// An analysed paragraph has two bytes for each byte of its text. All bytes of a
+// character have the same ones, except for BYTE_CONT. A pure left-to-right
+// paragraph has none: everything in it is one run at level 0.
+pub struct:ParaSlot = {
+    sealed ParaId:id;
+    sealed bool:live;
+    sealed int64:byte_len;
+    uint8:level;                // of the first segment
+    uint32:flags;               // PARA_* and SPOOF_*
+    sealed int64:next_free;
+    buffer:levels;              // at least byte_len long: the level, and BYTE_MIRRORED
+    buffer:classes;             // as long: the original BidiClass, and the other BYTE_* bits
+};
+pub fixed uint8:BYTE_LEVEL     = 127u8;
+pub fixed uint8:BYTE_MIRRORED  = 128u8;
+pub fixed uint8:BYTE_CLASS     = 31u8;
+pub fixed uint8:BYTE_SEG_START = 32u8;          // the first character of a segment
+pub fixed uint8:BYTE_SEG_RTL   = 64u8;          // the segment's paragraph level is 1
+pub fixed uint8:BYTE_CONT      = 128u8;         // not the first byte of its character
+
+#[derive(Copy)]
+pub struct:LineSlot = {
+    sealed LineId:id;           // NO_LINE when there is no current line
+    sealed int64:para;          // index in `paras`
+    sealed int64:byte_lo;
+    sealed int64:byte_hi;
+    int64:runs;
+};
+
+pub struct:BidiSession = {
+    sealed BidiLimits:lim;
+    sealed int64:live;                  // live paragraphs
+    sealed int64:free_slot;             // the first of the free slots, or -1. No other free slot has buffers.
+    sealed int64:retained_bytes;        // the buffers of all paragraphs
+    sealed int64:scratch_bytes;
+    sealed int64:last_line;
+    // The rules borrow the arrays and buffers. Only this file may resize or replace them.
+    List<ParaSlot>:paras;
+    BidiScratch:scratch;
+    LineSlot:line;
+};
+
+func:lesser = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+
+func:filled<T: Copy> = List<T>(int64:n, T:value) never fails {
+    List<T>:l = raw list_init::<T>(n);
+    while (l.count < n) decreases (n - l.count) { drop list_push(@l, value); }
+    pass l;
+};
+
+func:scratch_new = BidiScratch(int64:entries) never fails {
+    pass BidiScratch{
+        chars: raw filled(entries, CharSlot{ props: 0u8, kind: 0u8, level: 0u8, len: 0u8 }),
+        link: raw filled(entries, 0i32), order: raw filled(entries, 0i32), pair: raw filled(entries, 0i32),
+        strong_l: raw filled(entries, 0i32), strong_r: raw filled(entries, 0i32)
+    };
+};
+
+pub func:session_init = BidiSession(BidiLimits:lim) never fails {
+    pass BidiSession{
+        lim: BidiLimits{
+            max_para_bytes: raw lesser(lim.max_para_bytes, MOST_PARA_BYTES),
+            max_scratch_bytes: lim.max_scratch_bytes,
+            max_live_paragraphs: raw lesser(lim.max_live_paragraphs, MOST_LIVE)
+        },
+        live: 0i64, free_slot: -1i64, retained_bytes: 0i64, scratch_bytes: 0i64, last_line: 0i64,
+        paras: raw list_init::<ParaSlot>(1i64),
+        scratch: raw scratch_new(0i64),
+        line: LineSlot{ id: NO_LINE, para: 0i64, byte_lo: 0i64, byte_hi: 0i64, runs: 0i64 }
+    };
+};
+
+func:scratch_replace = NIL(BidiSession->:s, int64:entries) never fails {
+    // Free the old arrays first, so the limit also holds while they are replaced.
+    s.scratch = raw scratch_new(0i64);
+    s.scratch = raw scratch_new(entries);
+    s.scratch_bytes = entries * SCRATCH_ENTRY_BYTES;
+    s.line.id = NO_LINE;
+    pass NIL;
+};
+
+func:scratch_fits = bool(BidiSession->:s, int64:chars) never fails {
+    pass (chars < s.lim.max_scratch_bytes / SCRATCH_ENTRY_BYTES);
+};
+
+// Arrays for `chars` characters. New ones end the current line.
+pub func:scratch_reserve = NIL(BidiSession->:s, int64:chars) {
+    if (!(raw scratch_fits(s, chars))) { fail BidiParaTooLong; }
+    int64:have = s.scratch.chars.count;
+    if (chars < have) { pass NIL; }
+    int64:entries = have + (have / 2i64);
+    if (entries < LEAST_ENTRIES) { entries = LEAST_ENTRIES; }
+    if (entries <= chars) { entries = chars + 1i64; }
+    drop scratch_replace(s, raw lesser(entries, s.lim.max_scratch_bytes / SCRATCH_ENTRY_BYTES));
+    pass NIL;
+};
+
+func:para_replace = NIL(BidiSession->:s, int64:i, int64:size) never fails {
+    int64:other = s.retained_bytes - (2i64 * s.paras[i].levels.len);
+    s.paras[i].levels = buffer_new(0i64);
+    s.paras[i].classes = buffer_new(0i64);
+    s.paras[i].levels = buffer_new(size);
+    s.paras[i].classes = buffer_new(size);
+    s.retained_bytes = other + (2i64 * size);
+    pass NIL;
+};
+
+func:para_take = int64(BidiSession->:s, int64:bytes) {
+    if (s.live >= s.lim.max_live_paragraphs) { fail BidiNoSlot; }
+    int64:i = s.free_slot;
+    if (i < 0i64) {
+        i = s.paras.count;
+        drop list_push(@s.paras, ParaSlot{
+            id: ParaId{ i: i + GENERATION }, live: true, byte_len: bytes, level: 0u8, flags: 0u32, next_free: -1i64,
+            levels: buffer_new(0i64), classes: buffer_new(0i64)
+        });
+    } else {
+        s.free_slot = s.paras[i].next_free;
+        s.paras[i].id = ParaId{ i: s.paras[i].id.i + GENERATION };
+        s.paras[i].live = true;
+        s.paras[i].byte_len = bytes;
+        s.paras[i].level = 0u8;
+        s.paras[i].flags = 0u32;
+    }
+    s.live = s.live + 1i64;
+    s.line.id = NO_LINE;
+    pass i;
+};
+
+// A pure left-to-right paragraph, of any length.
+pub func:para_open_ltr = ParaId(BidiSession->:s, int64:bytes) {
+    int64:i = relay para_take(s, bytes);
+    s.paras[i].flags = PARA_PURE_LTR;
+    if (s.paras[i].levels.len > 0i64) { drop para_replace(s, i, 0i64); }
+    pass s.paras[i].id;
+};
+
+// Any other paragraph, and the arrays to analyse its `chars` characters in. Everything
+// that can be refused is refused here, before anything changes. The caller then
+// fills in the level, the flags and all of both buffers up to `bytes`.
+pub func:para_open = ParaId(BidiSession->:s, int64:bytes, int64:chars) {
+    if ((bytes > s.lim.max_para_bytes) || !(raw scratch_fits(s, chars))) { fail BidiParaTooLong; }
+    int64:i = relay para_take(s, bytes);
+    relay scratch_reserve(s, chars);
+    int64:have = s.paras[i].levels.len;
+    if ((have < bytes) || (have > bytes + (bytes / 32i64) + 1024i64)) {
+        // Whole blocks of 64, so that typing does not replace the buffers for every character.
+        drop para_replace(s, i, (bytes + 63i64) & (~63i64));
+    }
+    pass s.paras[i].id;
+};
+
+pub func:para_index = int64(BidiSession->:s, ParaId:id) {
+    int64:i = id.i & (GENERATION - 1i64);
+    if (i >= s.paras.count) { fail BidiStaleHandle; }
+    if ((!s.paras[i].live) || (s.paras[i].id.i != id.i)) { fail BidiStaleHandle; }
+    pass i;
+};
+
+// The next paragraph gets the slot with its buffers, as when edited text replaces its old
+// version. The slot released before it loses its own.
+pub func:para_close = NIL(BidiSession->:s, ParaId:id) {
+    int64:i = relay para_index(s, id);
+    int64:before = s.free_slot;
+    if (before >= 0i64) { drop para_replace(s, before, 0i64); }
+    s.paras[i].live = false;
+    s.live = s.live - 1i64;
+    s.line.id = NO_LINE;
+    if (id.i / GENERATION < LAST_GENERATION) {
+        s.paras[i].next_free = before;
+        s.free_slot = i;
+    } else {
+        drop para_replace(s, i, 0i64);      // out of generations, so never used again
+    }
+    pass NIL;
+};
+
+// Whether a line, a run or a caret may start or end at `off`. A pure left-to-right paragraph
+// does not know where its characters start, so there every offset in it will do.
+pub func:para_boundary = bool(BidiSession->:s, int64:i, int64:off) never fails {
+    if ((off < 0i64) || (off > s.paras[i].byte_len)) { pass false; }
+    if ((off == s.paras[i].byte_len) || ((s.paras[i].flags & PARA_PURE_LTR) != 0u32)) { pass true; }
+    pass ((s.paras[i].classes[off] & BYTE_CONT) == 0u8);
+};
+
+// Makes [lo, hi) of a paragraph the current line. Reserve the arrays first.
+pub func:line_open = LineId(BidiSession->:s, ParaId:para, int64:lo, int64:hi) {
+    int64:i = relay para_index(s, para);
+    if ((lo > hi) || !(raw para_boundary(s, i, lo)) || !(raw para_boundary(s, i, hi))) { fail BidiBadRange; }
+    s.last_line = s.last_line + 1i64;
+    s.line = LineSlot{ id: LineId{ i: s.last_line }, para: i, byte_lo: lo, byte_hi: hi, runs: 0i64 };
+    pass s.line.id;
+};
+
+pub func:line_check = NIL(BidiSession->:s, LineId:id) {
+    if ((id.i == NO_LINE.i) || (id.i != s.line.id.i)) { fail BidiStaleHandle; }
+    pass NIL;
+};
+
+// Leaves at most keep_bytes in memory that no live paragraph needs: the arrays, and the
+// buffers of the paragraph released last. Ends the current line.
+pub func:session_trim = NIL(BidiSession->:s, int64:keep_bytes) never fails {
+    int64:keep = is (keep_bytes > 0i64) : keep_bytes : 0i64;
+    int64:i = s.free_slot;
+    if (i >= 0i64) {
+        if ((2i64 * s.paras[i].levels.len) + s.scratch_bytes > keep) { drop para_replace(s, i, 0i64); }
+    }
+    if (s.scratch_bytes > keep) { drop scratch_replace(s, keep / SCRATCH_ENTRY_BYTES); }
+    s.line.id = NO_LINE;
+    pass NIL;
+};

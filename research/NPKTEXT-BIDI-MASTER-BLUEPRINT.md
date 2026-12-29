@@ -20,7 +20,7 @@ The FriBidi release numbers and the RustSec id in the list above were not re-ver
 
 `npktext-bidi` solves all of these by construction:
 1. **Guaranteed `O(N)` Time & Bounded Stack Constants (`0` Recursion, `0` Quadratic Scans)**: Pre-links matching isolate pairs (`LRI`/`RLI`/`FSI` <-> `PDI`) in one `O(N)` forward pass with a paragraph-sized index stack (`BD9` matching has no depth limit, unlike the `127`-slot `DirStatusEntry` stack of `X1..X8`) so `P2`/`FSI` first-strong scans never re-walk nested isolates; bounds `BD16`/`N0` bracket pairing strictly to UAX #9's **`63`-entry stack per Isolating Run Sequence** with `O(1)` canonical bracket lookup.
-2. **Zero-Deletion Retaining-Index Architecture**: Rule `X9` (`RLE`, `LRE`, `RLO`, `LRO`, `PDF`, `BN`) marks slots `LEVEL_REMOVED = -1i8` in-place rather than compacting or copying the caller's UTF-8 string. Every character retains its exact `(utf8_byte_offset, utf8_byte_len, scalar_index)` throughout `P1..L4`.
+2. **Zero-Deletion Retaining-Index Architecture**: Rule `X9` (`RLE`, `LRE`, `RLO`, `LRO`, `PDF`, `BN`) marks slots `LEVEL_REMOVED = 255u8` in-place rather than compacting or copying the caller's UTF-8 string. Every character retains its byte range in the text throughout `P1..L4`.
 3. **Static `< 22 KiB` 3-Stage Unicode 18.0.0 RODATA Trie + `uint64` SWAR / `simd<uint8, 16>` Pure-LTR Fast Path**: Pure ASCII / pure-LTR Latin paragraphs bypass `X1..N2` in nanoseconds with zero scratch traffic, emitting a single level-`0` `BidiRun`.
 4. **First-Class `HL4` Structured-Code & Trojan-Source (`CVE-2021-42574`) Guard**: Emits zero-cost security bitflags and span diagnostics during `X1..X8` whenever bidi overrides/isolates/marks appear unclosed across line, string-literal, comment, or identifier boundaries—serving both `npkgui` text widgets and `npkforge` / `npkc` source auditing.
 5. **Exact HarfBuzz-Compatible `npktext-shape` & `npkgui` Line-Wrap Handoff**: Separates once-per-paragraph analysis (`P1..I2`) from per-wrapped-line reordering (`L1..L2`), handing **monodirectional runs in logical character order** (`Direction.Ltr` or `Direction.Rtl`) to `npktext-shape` while ordering the runs themselves visually across the wrapped line.
@@ -36,7 +36,8 @@ Agents working in `shaglama/npktext-bidi` MUST enforce these `npkc` (`--extra-pi
 4. **NIKOS Gate**: Run `scripts/verify_nikos.sh PROGRAM [ENTRY]`, requiring `The program is SAFE`: `0` errors, `0` warnings and `0` unproven places.
    - The script and `nikos_gate.py` come from `npkcompress`; section 2 rule 4 of its blueprint has the passes and what code and harnesses have to do to be provable (tables and buffers of a constant size, unknown bytes and lengths, one call of each form instead of a loop of calls, a function that may refuse split from the one that acts).
    - Corrected 2026-12-29: this rule used to name the passes of the Phase-0 gate. They analyse `npkc`'s IR as it is, where NIKOS stops at the first `decreases` loop and reports the rest as unreachable, so a harness could pass without its code being analysed. `verify_seed.sh` still prints the Phase-0 counts of the seed, only for comparison.
-   - `tests/nikos_unproven.json` records places that stay unproven, per harness, and the gate refuses any that is not in it. It is empty and should stay so.
+   - `tests/nikos_unproven.json` records places that stay unproven, per harness, and the gate refuses any that is not in it. There are none, and it should stay so. The file also names the programs for which the interval domain alone is run. A check counts as proven when either domain proves it, so where intervals prove everything the second domain adds nothing but time (for `wp01_session` 100 seconds against 2).
+   - After a call that can refuse, NIKOS takes the state for either outcome, so it no longer knows a size that the call set. A comparison with the expected size brings it back, but only through a pointer to the session (`release_steps` in `tests/wp01_session/wp01_session.npk`).
    - A pass covers the entry point analysed with the inputs its harness supplies. It does not model Nitpick traps (`IntOverflow`, `OutOfBounds`, ...), which `npkc --obligations` covers.
 5. **Borrowed Slices**: A slice is a second-class borrow (`TYPE_REFERENCE.md` section 9.2.1): it can be passed down and returned only when rooted at a parameter, and a `BidiSession` cannot keep a caller's slice past the call (`NITPICK-BORROW-002`). So the session copies what it must keep (levels, classes), never the text, and every function that returns a list writes it into a caller-provided slice and returns the count.
 
@@ -61,9 +62,9 @@ npktext-bidi/
 │   └── fetch_ucd_18_tests.sh            # Checksum-verified fetcher for Unicode 18.0.0 BidiTest.txt & BidiCharacterTest.txt
 ├── src/
 │   ├── contracts/
-│   │   ├── handles.npk                  # PORT-BIDI-01: ParaId, LineId, IrsId, RunId (int64, 0 = NO_*)
-│   │   ├── bidi_types.npk               # PORT-BIDI-01: 23 BidiClass variants, ParagraphDir, BidiLevel, BidiRun, CaretAffinity, SpoofFlags
-│   │   └── errors.npk                   # PORT-BIDI-01: BidiStatus, BidiLimits, TickBudget
+│   │   ├── handles.npk                  # PORT-BIDI-01: ParaId, LineId (int64, 0 = NO_*)
+│   │   ├── bidi_types.npk               # PORT-BIDI-01: 23 BidiClass variants, the types of section 3.3, the bits of lookup_bidi_props, RUN_*, PARA_* and SPOOF_*
+│   │   └── errors.npk                   # PORT-BIDI-01: the four named errors, BidiLimits
 │   ├── session/
 │   │   ├── bidi_session.npk             # Single reusable BidiSession arena (zero per-frame heap churn in npkgui)
 │   │   └── utf8_fastpath.npk            # PORT-BIDI-02: RFC 3629 UTF-8 decoder (WHATWG replacement U+FFFD mode + strict mode) & SWAR/SIMD pure-LTR scanner
@@ -119,7 +120,7 @@ npktext-bidi/
 
 ```nitpick
 #[derive(Copy)] pub struct:ParaId = { int64:i; };  // 0 = NO_PARA. Low 32 bits: slot; high 32 bits: generation, so a released id is detected.
-#[derive(Copy)] pub struct:LineId = { int64:i; };  // 0 = NO_LINE. Valid until the next reorder_line or release_paragraph on the same session.
+#[derive(Copy)] pub struct:LineId = { int64:i; };  // 0 = NO_LINE. Valid until the next reorder_line, analyze_paragraph, release_paragraph or session_trim on the same session.
 #[derive(Copy)] pub enum:ParagraphDir  = { AutoLtr; AutoRtl; FixedLtr; FixedRtl; };  // Auto*: P2/P3, falling back to that direction when there is no strong character (HL1)
 #[derive(Copy)] pub enum:RunDir        = { Ltr; Rtl; };
 #[derive(Copy)] pub enum:CaretAffinity = { Upstream; Downstream; };  // attached to the character that ends at the offset / that starts at it
@@ -129,8 +130,6 @@ npktext-bidi/
 #[derive(Copy)] pub struct:BidiRun = {
     int64:byte_start;  // logical order, byte_start < byte_end
     int64:byte_end;
-    int32:cp_start;
-    int32:cp_end;
     uint8:level;       // 0..126
     RunDir:dir;        // Rtl exactly when level is odd
     uint8:flags;       // RUN_L1_RESET = 1, RUN_HAS_MIRRORED = 2, RUN_HAS_CONTROLS = 4
@@ -173,9 +172,13 @@ A function with an `out` slice writes at most `out.len` entries and returns how 
 | `BidiParaTooLong` | A paragraph that is not pure left-to-right is longer than `max_para_bytes`, or needs more scratch than `max_scratch_bytes` | No paragraph is created. The caller lays the text out left to right and marks it as not bidi-resolved. |
 | `BidiNoSlot` | `max_live_paragraphs` ids are live | No paragraph is created |
 | `BidiStaleHandle` | A `ParaId` or `LineId` that was released or superseded | Unchanged |
-| `BidiBadRange` | An offset outside the paragraph or line, not on a code-point boundary, or `lo > hi`; unsorted or overlapping `spans` or `stops` | Unchanged |
+| `BidiBadRange` | An offset outside the paragraph or line, not on a code-point boundary (a pure left-to-right paragraph does not record the boundaries, so there any offset inside it is accepted), or `lo > hi`; unsorted or overlapping `spans` or `stops` | Unchanged |
 
 Ill-formed UTF-8 is not an error: analysis decodes in replacement mode, each maximal ill-formed subsequence counts as one `U+FFFD` (class `ON`) and keeps its byte range. Allocation failure is not an error either: in Nitpick it is the `HeapOom` trap, which ends the process, so the session compares every growth request with `max_scratch_bytes` before it allocates and the limits are the only defence.
+
+Corrected with `WP-01` (2026-12-29), before anything was built on it:
+- `BidiRun` had `cp_start` and `cp_end`. A pure left-to-right paragraph keeps nothing per character (section 4.2) and the text is not kept, so for non-ASCII text they could not be computed. No repository uses them: everything downstream counts bytes. The index of every 64th byte, which existed only for them, is gone too.
+- A `LineId` also ends with `analyze_paragraph` and `session_trim`, because the line's runs are kept in the scratch arrays (section 4.8). A caller that needs the line again calls `reorder_line` again, as it already had to after ordering any other line.
 
 ---
 
@@ -256,14 +259,14 @@ Agents MUST implement every rule below verbatim—zero shortcuts or approximate 
 
 1. **Two-Phase Paragraph vs. Wrapped-Line Contract (`reorder_l1_l4.npk`)**:
    - **`analyze_paragraph(session, utf8_bytes, para_dir)`** executes `P1..I2` **once** per paragraph, returning an immutable `ParaId` storing `original_classes[]` and `resolved_levels[]`.
-   - **Storage and cost**: outside the pure-LTR path the session keeps two bytes per UTF-8 byte of the paragraph, the resolved level and the original class of the character the byte belongs to (continuation bytes repeat their lead byte's values), plus the code-point index of every 64th byte for `cp_start`/`cp_end`. `reorder_line` therefore indexes by byte offset and costs `O(line bytes)`; it never walks from the start of the paragraph, so a paragraph wrapped into any number of lines costs `O(N)` in total. The text itself is not kept.
+   - **Storage and cost**: outside the pure-LTR path the session keeps two bytes per UTF-8 byte of the paragraph, the resolved level and the original class of the character the byte belongs to (continuation bytes repeat their lead byte's values). The spare bits of the two bytes hold what else a line needs: whether the character is mirrored (`BYTE_MIRRORED`, in the level byte), and in the class byte whether a segment starts here (`BYTE_SEG_START`), whether that segment's paragraph level is 1 (`BYTE_SEG_RTL`), and whether this is a continuation byte (`BYTE_CONT`). Segments therefore need no list of their own. `reorder_line` therefore indexes by byte offset and costs `O(line bytes)`; it never walks from the start of the paragraph, so a paragraph wrapped into any number of lines costs `O(N)` in total. The text itself is not kept.
    - **`paragraph_level_runs`** returns the logical level runs of a byte range before `L1`. The itemizer in `npkgui` intersects them with script and style spans and shapes each piece once for the unwrapped paragraph.
    - Whenever `npkgui` wraps the paragraph at logical byte boundaries `[line_byte_lo, line_byte_hi)`, **`reorder_line(session, para_id, line_byte_lo, line_byte_hi)`** copies only that line's `resolved_levels` slice and applies:
      - **`L1`**: Using **original** `BidiClass`es (ignoring `X9`-removed `BN`/embeddings seated between whitespace!), reset to `para_level`: (a) any `S` or `B` in the line, (b) any contiguous run of `WS`, `FSI`, `LRI`, `RLI`, `PDI` (and intervening `X9` chars) immediately preceding `S` or `B`, and (c) any contiguous run of `WS`, `FSI`, `LRI`, `RLI`, `PDI` (and intervening `X9` chars) at the **end of the wrapped line** (`line_byte_hi`).
      - **`L2` Run-Level & Character-Level Reversal**: Coalesce contiguous visible characters of equal post-`L1` level into logical `BidiRun`s, then reverse contiguous run spans from `max_level` down to `min_odd_level` (producing `visual_runs: BidiRun[]` in left-to-right screen order, plus `logical_to_visual[]` and `visual_to_logical[]` index maps for `BidiTest` / `BidiCharacterTest`). The reversal works on runs, not characters: `O(runs x levels present)`, with at most 127 levels.
      - **Run boundaries**: a line run never crosses a paragraph level-run boundary, and characters whose level `L1` changed form runs of their own, flagged `RUN_L1_RESET`, even next to a run of the same level. Each line run is thus a sub-range of exactly one piece the caller shaped. A reset run holds only whitespace, isolate controls and separators, whose advances do not depend on direction, so the caller reuses those glyphs although the run's direction changed. Splitting runs this way does not change the visual order `L2` produces.
 2. **Zero-Double-Reversal Contract with `npktext-shape`**:
-   - Each `BidiRun` in `visual_runs[]` carries `{ int64:byte_start; int64:byte_end; int32:cp_start; int32:cp_end; uint8:level; RunDir:dir; }`.
+   - Each `BidiRun` in `visual_runs[]` carries `{ int64:byte_start; int64:byte_end; uint8:level; RunDir:dir; uint8:flags; }`.
    - **IRONCLAD RULE**: `[byte_start, byte_end)` is a forward slice into the caller's original logical UTF-8 buffer! `npkgui` iterates `visual_runs` from `0` to `visual_runs.len - 1` (left-to-right on screen), passing each `run`'s **unreversed logical UTF-8 slice** and `run.dir` (`Ltr` if `(run.level & 1) == 0`, `Rtl` if `(run.level & 1) == 1`) to `npktext-shape`. `npktext-shape` shapes the run in logical order, applies `L4` (the `lookup_mirror_cp` code point when the font maps it, otherwise the OpenType `rtlm` feature on that character) and `ltra`/`rtla`, and reverses the output glyph array internally for `Rtl` runs!
 3. **Split/Dual Caret, Visual Movement, Hit Testing & Selection (`caret_selection.npk`)**:
    - A caret is `CaretPos { byte_off, affinity }`. At offset `o`, the character ending at `o` (`a`) and the character starting at `o` (`b`) each offer an edge: `a`'s trailing edge (its right side when its level is even, its left side when odd) and `b`'s leading edge. `caret_edges` returns them as `CaretEdge { kind, run_idx, byte_off, dir }`: the visual run holding the character, the logical boundary inside that run, and the run's direction for the caret's direction flag. The caller computes `x` for a `(run, boundary)` pair from its shaped clusters, and from `GDEF` ligature carets inside a ligature (`npktext-shape` `PORT-SHAPE-10`).
@@ -283,10 +286,10 @@ Agents MUST implement every rule below verbatim—zero shortcuts or approximate 
 
 ### 4.8 Limits, Memory, Long Paragraphs and Re-Analysis (`PORT-BIDI-01`, `WP-01`, `WP-17`)
 
-- **Defaults**: `max_para_bytes = 4,194,304` (4 MiB), `max_scratch_bytes = 134,217,728` (128 MiB), `max_live_paragraphs = 65,536`. All three are per session and set at `session_init`.
-- **Memory bounds**, which `AT-BIDI-19` measures: a pure-LTR paragraph keeps `O(1)` bytes at any length. Any other paragraph keeps `2` bytes per UTF-8 byte plus `4` bytes per 64 bytes, and analysis uses at most `24` bytes of scratch per code point (current class, level and flags: `4`; `match_pdi`: `4`; isolating-run position list: `4`; `pair_close`: `4`; the two `N0` prefix counts: `8`). Scratch belongs to the session, grows geometrically, is reused by every later call and is returned by `session_trim`. A line of 1,000,000 characters containing RTL text therefore needs at most 24 MB of scratch while it is analysed and 2 to 8 MB afterwards; the same line in pure ASCII needs neither.
+- **Defaults**: `max_para_bytes = 4,194,304` (4 MiB), `max_scratch_bytes = 134,217,728` (128 MiB), `max_live_paragraphs = 65,536`. All three are per session and set at `session_init`; `BIDI_DEFAULT_LIMITS` holds these values.
+- **Memory bounds**, which `AT-BIDI-19` measures: a pure-LTR paragraph keeps `O(1)` bytes at any length. Any other paragraph keeps `2` bytes per UTF-8 byte, in buffers rounded up to whole blocks of 64, and analysis uses `24` bytes of scratch per code point (`CharSlot`, with the byte of `lookup_bidi_props`, the current class, the level and the length in bytes: `4`; `match_pdi`, which for a bracket holds its canonical opening bracket instead: `4`; isolating-run position list: `4`; `pair_close`: `4`; the two `N0` prefix counts: `8`). `reorder_line` keeps its runs in the same arrays, since no analysis is running then. A run needs at most 12 bytes and there are no more runs than characters, so every line of a paragraph that could be analysed fits, and `reorder_line` cannot run out of scratch. Scratch belongs to the session, grows geometrically, is reused by every later call and is returned by `session_trim(keep_bytes)`, which leaves at most `keep_bytes` in memory that no live paragraph needs. A line of 1,000,000 characters containing RTL text therefore needs at most 24 MB of scratch while it is analysed and 2 to 8 MB afterwards; the same line in pure ASCII needs neither.
 - **Over the limit**: a paragraph that is not pure LTR and exceeds `max_para_bytes` fails with `BidiParaTooLong` before any scratch is touched. The caller draws it left to right and flags it, as editors do for over-long lines.
-- **No incremental mode in the first release**: inserting one character can change the level of every character after it, so an edit re-analyses its paragraph. The costs that make this acceptable are the ones the gates fix: one scan for a pure-LTR paragraph, linear time with the constants above otherwise. A code editor passes one line per call. To replace a paragraph, release the old id and analyse again: the slot and its storage are reused, so steady-state editing allocates nothing.
+- **No incremental mode in the first release**: inserting one character can change the level of every character after it, so an edit re-analyses its paragraph. The costs that make this acceptable are the ones the gates fix: one scan for a pure-LTR paragraph, linear time with the constants above otherwise. A code editor passes one line per call. To replace a paragraph, release the old id and analyse again: the slot and its storage are reused, so steady-state editing allocates nothing. Only the slot released last keeps its storage, so closing a document does not leave its memory behind, and a new paragraph does not take over a buffer that is far too long for it. A slot that has gone through all 2^31 generations is not used again.
 - **Threads**: a `BidiSession` is used by one thread at a time; sessions share nothing but the read-only tables.
 
 ---
@@ -364,6 +367,8 @@ Timing gates are ratios between two measurements taken on the same machine in th
 ## 7. Live-Verified Phase-0 Seed (`src/seed/npktext_bidi_seed.npk`)
 
 The following Phase-0 seed was compiled and verified live against `npkc` (`--extra-picky=no-wildx`, `27` obligation rows emitted, static zero-libc ELFs at `-O0` and `-O2` both exiting `0`) and NIKOS-clean (`ikos-analyzer` with `var-pack-dbm-congruence`: **`83` checks: `23` ok, `60` unreachable, `0` errors, `0` warnings**). This covers the calls the harness makes with fixed arguments, not every input, and NIKOS does not model Nitpick traps such as `IntOverflow`; discharge `npkc --obligations` for those.
+
+This is the seed as Phase 0 left it. Since `WP-01` the file imports `BidiClass` and `UAX9_MAX_DEPTH` from `src/contracts/bidi_types.npk`, with the same counts. `DirStatusEntry` and the two stack sizes, which the seed did not use, come with `WP-06` and `WP-09`.
 
 ```nitpick
 // Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npktext-bidi (shaglama/npktext-bidi).

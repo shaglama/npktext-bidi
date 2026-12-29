@@ -1,46 +1,22 @@
 // Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npktext-bidi (shaglama/npktext-bidi).
 mod:npktext_bidi_seed;
 
-pub fixed int64:UAX9_MAX_DEPTH         = 125i64;
-pub fixed int64:UAX9_STATUS_STACK_CAP  = 127i64;
-pub fixed int64:UAX9_MAX_BRACKET_DEPTH = 63i64;
-
-#[derive(Copy)]
-pub enum:BidiClass = {
-    L; R; AL; EN; ES; ET; AN; CS; NSM; BN;
-    B; S; WS; ON;
-    LRE; LRO; RLE; RLO; PDF;
-    LRI; RLI; FSI; PDI;
-};
-
-#[derive(Copy)]
-pub enum:OverrideStatus = {
-    Neutral;
-    ForceLtr;
-    ForceRtl;
-};
-
-#[derive(Copy)]
-pub struct:DirStatusEntry = {
-    int64:level;
-    OverrideStatus:override_mode;
-    bool:is_isolate;
-};
+pub use "../contracts/bidi_types.npk".*;
 
 // UAX #9 BD3/X2..X5: least greater odd level (`(level + 1) | 1`) and least greater even level (`(level + 2) & ~1`).
 pub func:next_odd_level = int64(int64:lvl) pure never fails {
-    int64:clamped = is (lvl < 0i64) : 0i64 : (is (lvl > 125i64) : 125i64 : lvl);
+    int64:clamped = is (lvl < 0i64) : 0i64 : (is (lvl > UAX9_MAX_DEPTH) : UAX9_MAX_DEPTH : lvl);
     pass ((clamped + 1i64) | 1i64);
 };
 
 pub func:next_even_level = int64(int64:lvl) pure never fails {
-    int64:clamped = is (lvl < 0i64) : 0i64 : (is (lvl > 125i64) : 125i64 : lvl);
+    int64:clamped = is (lvl < 0i64) : 0i64 : (is (lvl > UAX9_MAX_DEPTH) : UAX9_MAX_DEPTH : lvl);
     pass ((clamped + 2i64) & (~1i64));
 };
 
 // UAX #9 I1 & I2 implicit level resolution over resolved weak/neutral BidiClass.
 pub func:resolve_implicit_level = int64(int64:embed_lvl, BidiClass:cls) pure never fails {
-    int64:e = is (embed_lvl < 0i64) : 0i64 : (is (embed_lvl > 125i64) : 125i64 : embed_lvl);
+    int64:e = is (embed_lvl < 0i64) : 0i64 : (is (embed_lvl > UAX9_MAX_DEPTH) : UAX9_MAX_DEPTH : embed_lvl);
     bool:is_odd = (e & 1i64) != 0i64;
     if (!is_odd) {
         pick (cls) {

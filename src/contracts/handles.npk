@@ -1,0 +1,14 @@
+mod:handles;
+
+// Handles are local to one session. Zero is always invalid.
+
+// Low 32 bits: slot; high 32 bits: generation, from 1. A slot is used again under
+// another generation, so a released id is detected.
+#[derive(Copy)] pub struct:ParaId = { int64:i; };
+
+// The session's one current line. Every later reorder_line, analyze_paragraph,
+// release_paragraph or session_trim on the session ends it.
+#[derive(Copy)] pub struct:LineId = { int64:i; };
+
+pub fixed ParaId:NO_PARA = ParaId{ i: 0i64 };
+pub fixed LineId:NO_LINE = LineId{ i: 0i64 };

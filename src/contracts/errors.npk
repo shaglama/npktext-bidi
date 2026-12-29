@@ -1,0 +1,19 @@
+mod:errors;
+
+// A call that fails leaves the session as it was.
+pub error:BidiParaTooLong;   // over max_para_bytes, or needs more than max_scratch_bytes; never pure left-to-right text
+pub error:BidiNoSlot;        // max_live_paragraphs paragraphs are live
+pub error:BidiStaleHandle;   // a ParaId or LineId that was released or superseded
+pub error:BidiBadRange;      // outside the text, inside a character, lo > hi, or an unsorted or overlapping list
+
+// Per session, set at session_init. A limit of zero or less is valid and leaves no room for any text.
+#[derive(Copy)]
+pub struct:BidiLimits = {
+    int64:max_para_bytes;       // pure left-to-right paragraphs are exempt
+    int64:max_scratch_bytes;
+    int64:max_live_paragraphs;
+};
+
+pub fixed BidiLimits:BIDI_DEFAULT_LIMITS = BidiLimits{
+    max_para_bytes: 4194304i64, max_scratch_bytes: 134217728i64, max_live_paragraphs: 65536i64
+};

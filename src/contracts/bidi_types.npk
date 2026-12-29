@@ -1,0 +1,59 @@
+mod:bidi_types;
+
+// UAX #9 BD2: the deepest explicit level. I1 and I2 can add one to it.
+pub fixed int64:UAX9_MAX_DEPTH = 125i64;
+
+// The values are the ones the tables of src/ucd and the session store.
+#[derive(Copy)]
+pub enum:BidiClass = {
+    L; R; AL; EN; ES; ET; AN; CS; NSM; BN;
+    B; S; WS; ON;
+    LRE; LRO; RLE; RLO; PDF;
+    LRI; RLI; FSI; PDI;
+};
+
+// The byte of lookup_bidi_props.
+pub fixed uint8:PROP_CLASS    = 31u8;       // mask of the BidiClass
+pub fixed uint8:PROP_OPEN     = 32u8;       // opening paired bracket
+pub fixed uint8:PROP_CLOSE    = 64u8;       // closing paired bracket
+pub fixed uint8:PROP_MIRRORED = 128u8;      // Bidi_Mirrored=Yes
+
+// Auto*: rules P2 and P3, and this direction when there is no strong character (HL1).
+#[derive(Copy)] pub enum:ParagraphDir  = { AutoLtr; AutoRtl; FixedLtr; FixedRtl; };
+#[derive(Copy)] pub enum:RunDir        = { Ltr; Rtl; };
+// Attached to the character that ends at the offset / that starts at it.
+#[derive(Copy)] pub enum:CaretAffinity = { Upstream; Downstream; };
+#[derive(Copy)] pub enum:SyntaxKind    = { Other; Identifier; Punctuation; StringContent; CommentContent; };
+#[derive(Copy)] pub enum:EdgeKind      = { InRun; LineStart; LineEnd; };
+
+// Byte offsets count from the start of the analysed text and lie between characters.
+// The bytes of a run are in logical order, whatever its direction.
+#[derive(Copy)]
+pub struct:BidiRun = {
+    int64:byte_start;       // < byte_end
+    int64:byte_end;
+    uint8:level;            // 0..126
+    RunDir:dir;             // Rtl exactly when level is odd
+    uint8:flags;            // RUN_*
+};
+pub fixed uint8:RUN_L1_RESET     = 1u8;
+pub fixed uint8:RUN_HAS_MIRRORED = 2u8;
+pub fixed uint8:RUN_HAS_CONTROLS = 4u8;
+
+#[derive(Copy)] pub struct:SyntaxSpan  = { int64:byte_lo; int64:byte_hi; SyntaxKind:kind; };
+#[derive(Copy)] pub struct:CaretPos    = { int64:byte_off; CaretAffinity:affinity; };
+#[derive(Copy)] pub struct:CaretEdge   = { EdgeKind:kind; int32:run_idx; int64:byte_off; RunDir:dir; };
+#[derive(Copy)] pub struct:CaretVisual = { CaretEdge:primary; CaretEdge:secondary; bool:is_split; };
+#[derive(Copy)] pub struct:SelSpan     = { int32:run_idx; int64:byte_lo; int64:byte_hi; };
+#[derive(Copy)] pub struct:SpoofDiag   = { int64:byte_off; uint32:cp; uint32:flag; };   // one SPOOF_* bit
+
+// paragraph_flags returns bits of both groups.
+pub fixed uint32:PARA_PURE_LTR     = 1u32;
+pub fixed uint32:PARA_HAS_RTL      = 2u32;
+pub fixed uint32:PARA_HAS_CONTROLS = 4u32;
+pub fixed uint32:PARA_CODE_MODE    = 8u32;
+pub fixed uint32:SPOOF_UNCLOSED_OVERRIDE    = 256u32;
+pub fixed uint32:SPOOF_UNCLOSED_ISOLATE     = 512u32;
+pub fixed uint32:SPOOF_STRAY_POP            = 1024u32;
+pub fixed uint32:SPOOF_EXPLICIT_OVERRIDE    = 2048u32;
+pub fixed uint32:SPOOF_MIXED_DIR_IDENTIFIER = 4096u32;

@@ -1,0 +1,152 @@
+mod:weak_w1_w7;
+
+// WP-08 (Track B, PORT-BIDI-05): Per-Isolating-Run-Sequence O(N) UAX #9 rev 52 W1..W7
+// weak-type resolver (including isolate-adjacent NSM -> ON and bidirectional W5 ET sweeps).
+pub use "./isolating_runs_x9_x10.npk".*;
+use "../session/bidi_session.npk".*;
+
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_AL  = 2u8;
+fixed uint8:CLS_EN  = 3u8;
+fixed uint8:CLS_ES  = 4u8;
+fixed uint8:CLS_ET  = 5u8;
+fixed uint8:CLS_AN  = 6u8;
+fixed uint8:CLS_CS  = 7u8;
+fixed uint8:CLS_NSM = 8u8;
+fixed uint8:CLS_ON  = 13u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_PDI = 22u8;
+
+func:is_isolate_cls = bool(uint8:cls) pure never fails {
+    pass ((cls >= CLS_LRI) && (cls <= CLS_PDI));
+};
+
+// UAX #9 rev 52 W1..W7 in-place on `chars[].kind` for one Isolating Run Sequence `seq[0..m]`.
+// `sos` is CLS_L (0u8) or CLS_R (1u8). Preserves `chars[].props`, `chars[].level`, and `chars[].len`.
+pub func:resolve_weak_w1_w7 = NIL(
+    CharSlot[]:chars, fixed int32[]:seq, uint8:sos
+) never fails {
+    int64:n = chars.len;
+    int64:m = seq.len;
+    if ((n <= 0i64) || (m <= 0i64)) { pass NIL; }
+    uint8:sos_cls = is (sos == CLS_R) : CLS_R : CLS_L;
+
+    // W1: NSM takes previous character's type (or sos at start of IRS), except ON after LRI/RLI/FSI/PDI.
+    uint8:prev_kind = sos_cls;
+    int64:k = 0i64;
+    while (k < m) decreases (m - k) {
+        int64:idx = seq[k] => int64;
+        if ((idx >= 0i64) && (idx < n)) {
+            uint8:t = chars[idx].kind;
+            if (t == CLS_NSM) {
+                t = is (raw is_isolate_cls(prev_kind)) : CLS_ON : prev_kind;
+                chars[idx].kind = t;
+            }
+            prev_kind = t;
+        }
+        k = k +% 1i64;
+    }
+
+    // W2 & W3: EN -> AN when last strong in {L, R, AL, sos} is AL; then AL -> R.
+    uint8:last_strong = sos_cls;
+    k = 0i64;
+    while (k < m) decreases (m - k) {
+        int64:idx = seq[k] => int64;
+        if ((idx >= 0i64) && (idx < n)) {
+            uint8:t = chars[idx].kind;
+            if ((t == CLS_L) || (t == CLS_R)) {
+                last_strong = t;
+            } else if (t == CLS_AL) {
+                last_strong = CLS_AL;
+                chars[idx].kind = CLS_R;
+            } else if ((t == CLS_EN) && (last_strong == CLS_AL)) {
+                chars[idx].kind = CLS_AN;
+            }
+        }
+        k = k +% 1i64;
+    }
+
+    // W4: single ES between two EN -> EN; single CS between two numbers of the same type -> that type.
+    if (m >= 3i64) {
+        k = 1i64;
+        int64:last_mid = m -% 1i64;
+        while (k < last_mid) decreases (last_mid - k) {
+            int64:idx = seq[k] => int64;
+            if ((idx >= 0i64) && (idx < n)) {
+                uint8:t = chars[idx].kind;
+                if ((t == CLS_ES) || (t == CLS_CS)) {
+                    int64:pi = seq[k -% 1i64] => int64;
+                    int64:ni = seq[k +% 1i64] => int64;
+                    if ((pi >= 0i64) && (pi < n) && (ni >= 0i64) && (ni < n)) {
+                        uint8:pt = chars[pi].kind;
+                        uint8:nt = chars[ni].kind;
+                        if (t == CLS_ES) {
+                            if ((pt == CLS_EN) && (nt == CLS_EN)) {
+                                chars[idx].kind = CLS_EN;
+                            }
+                        } else {
+                            if (((pt == CLS_EN) || (pt == CLS_AN)) && (pt == nt)) {
+                                chars[idx].kind = pt;
+                            }
+                        }
+                    }
+                }
+            }
+            k = k +% 1i64;
+        }
+    }
+
+    // W5: maximal contiguous ET runs adjacent (before or after) to EN -> EN.
+    k = 0i64;
+    while (k < m) decreases (m - k) {
+        int64:idx = seq[k] => int64;
+        if ((idx < 0i64) || (idx >= n) || (chars[idx].kind != CLS_ET)) {
+            k = k +% 1i64;
+        } else {
+            int64:stop = k +% 1i64;
+            while (stop < m) decreases (m - stop) {
+                int64:si = seq[stop] => int64;
+                if ((si < 0i64) || (si >= n) || (chars[si].kind != CLS_ET)) { break; }
+                stop = stop +% 1i64;
+            }
+            bool:adj_en = false;
+            if (k > 0i64) {
+                int64:pi = seq[k -% 1i64] => int64;
+                if ((pi >= 0i64) && (pi < n) && (chars[pi].kind == CLS_EN)) { adj_en = true; }
+            }
+            if ((!adj_en) && (stop < m)) {
+                int64:ni = seq[stop] => int64;
+                if ((ni >= 0i64) && (ni < n) && (chars[ni].kind == CLS_EN)) { adj_en = true; }
+            }
+            if (adj_en) {
+                int64:j = k;
+                while (j < stop) decreases (stop - j) {
+                    int64:ji = seq[j] => int64;
+                    if ((ji >= 0i64) && (ji < n)) { chars[ji].kind = CLS_EN; }
+                    j = j +% 1i64;
+                }
+            }
+            k = stop;
+        }
+    }
+
+    // W6 & W7: remaining ES/ET/CS -> ON; EN -> L when last strong in {L, R, sos} is L.
+    uint8:last_lr = sos_cls;
+    k = 0i64;
+    while (k < m) decreases (m - k) {
+        int64:idx = seq[k] => int64;
+        if ((idx >= 0i64) && (idx < n)) {
+            uint8:t = chars[idx].kind;
+            if ((t == CLS_L) || (t == CLS_R)) {
+                last_lr = t;
+            } else if (t == CLS_EN) {
+                if (last_lr == CLS_L) { chars[idx].kind = CLS_L; }
+            } else if ((t == CLS_ES) || (t == CLS_ET) || (t == CLS_CS)) {
+                chars[idx].kind = CLS_ON;
+            }
+        }
+        k = k +% 1i64;
+    }
+    pass NIL;
+};

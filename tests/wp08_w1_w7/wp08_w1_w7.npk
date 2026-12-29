@@ -1,0 +1,381 @@
+// WP-08 (PORT-BIDI-05, AT-BIDI-09): Per-IRS O(N) UAX #9 W1..W7 weak-type resolver.
+// Arguments:
+//   none                   -> NIKOS harness + self-contained unit tests
+//   batch in_file out_file -> run full P2..W7 pipeline on batch of (para_level, class_seq)
+//   bench kind k           -> O(N) scaling benchmark ('e'=ET chains, 'm'=NSM chains, 's'=EN/ES/CS)
+mod:wp08_w1_w7;
+
+use "../../src/session/bidi_session.npk".*;
+use "../../src/core/explicit_x1_x8.npk".*;
+use "../../src/core/weak_w1_w7.npk".*;
+
+fixed int64:ROOM = 32i64;
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_AL  = 2u8;
+fixed uint8:CLS_EN  = 3u8;
+fixed uint8:CLS_ES  = 4u8;
+fixed uint8:CLS_ET  = 5u8;
+fixed uint8:CLS_AN  = 6u8;
+fixed uint8:CLS_CS  = 7u8;
+fixed uint8:CLS_NSM = 8u8;
+fixed uint8:CLS_ON  = 13u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_RLI = 20u8;
+fixed uint8:CLS_FSI = 21u8;
+fixed uint8:CLS_PDI = 22u8;
+
+func:slot_of_cls = CharSlot(uint8:c) pure never fails {
+    pass CharSlot{ props: c, kind: c, level: 0u8, len: 1u8 };
+};
+
+func:filled<T: Copy> = List<T>(int64:n, T:value) never fails {
+    List<T>:l = raw list_init::<T>(n);
+    while (l.count < n) decreases (n - l.count) { drop list_push(@l, value); }
+    pass l;
+};
+
+// NIKOS forgets the values while runtime keeps them: no square leaves 3 mod 7.
+func:veil_slots = NIL(CharSlot[]:c) never fails {
+    int64:i = 0i64;
+    while (i < c.len) decreases (c.len - i) {
+        if ((i * i) % 7i64 == 3i64) {
+            uint8:k = (i % 23i64) =>! uint8;
+            c[i] = CharSlot{ props: k, kind: k, level: 0u8, len: 1u8 };
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_seq = NIL(int32[]:s) never fails {
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) {
+        if ((i * i) % 7i64 == 3i64) {
+            s[i] = ((i % 34i64) - 1i64) =>! int32;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
+    int64:v = n;
+    int64:i = lo;
+    while (i <= hi) decreases (hi - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+// Covers every function and every memory access in weak_w1_w7.npk with unknown classes,
+// unknown IRS indices, unknown lengths (0..32), and unknown sos (0..1).
+pub func:nikos_proof_harness = int32() never fails {
+    List<CharSlot>:slots = raw filled(ROOM, raw slot_of_cls(CLS_ON));
+    List<int32>:seq = raw filled(ROOM, 0i32);
+    int64:i = 0i64;
+    while (i < ROOM) decreases (ROOM - i) {
+        seq[i] = i =>! int32;
+        i = i + 1i64;
+    }
+
+    // Concrete 19-char IRS exercising every branch of W1..W7:
+    // [NSM, LRI, NSM, AL, EN, CS, EN, L, ET, EN, ES, EN, ET, ES, R, ET, L, EN, R] at sos=L
+    slots[0i64]  = raw slot_of_cls(CLS_NSM);
+    slots[1i64]  = raw slot_of_cls(CLS_LRI);
+    slots[2i64]  = raw slot_of_cls(CLS_NSM);
+    slots[3i64]  = raw slot_of_cls(CLS_AL);
+    slots[4i64]  = raw slot_of_cls(CLS_EN);
+    slots[5i64]  = raw slot_of_cls(CLS_CS);
+    slots[6i64]  = raw slot_of_cls(CLS_EN);
+    slots[7i64]  = raw slot_of_cls(CLS_L);
+    slots[8i64]  = raw slot_of_cls(CLS_ET);
+    slots[9i64]  = raw slot_of_cls(CLS_EN);
+    slots[10i64] = raw slot_of_cls(CLS_ES);
+    slots[11i64] = raw slot_of_cls(CLS_EN);
+    slots[12i64] = raw slot_of_cls(CLS_ET);
+    slots[13i64] = raw slot_of_cls(CLS_ES);
+    slots[14i64] = raw slot_of_cls(CLS_R);
+    slots[15i64] = raw slot_of_cls(CLS_ET);
+    slots[16i64] = raw slot_of_cls(CLS_L);
+    slots[17i64] = raw slot_of_cls(CLS_EN);
+    slots[18i64] = raw slot_of_cls(CLS_R);
+
+    drop veil_slots(slots[0i64...ROOM]);
+    drop veil_seq(seq[0i64...ROOM]);
+    int64:n = raw veil_range(19i64, 0i64, ROOM);
+    int64:m = raw veil_range(19i64, 0i64, ROOM);
+    uint8:sos = (raw veil_range(0i64, 0i64, 1i64)) =>! uint8;
+
+    drop resolve_weak_w1_w7(slots[0i64...n], seq[0i64...m], sos);
+
+    if ((slots[0i64].kind != CLS_L) || (slots[1i64].kind != CLS_LRI) || (slots[2i64].kind != CLS_ON)) { pass 1i32; }
+    if ((slots[3i64].kind != CLS_R) || (slots[4i64].kind != CLS_AN) || (slots[5i64].kind != CLS_AN) || (slots[6i64].kind != CLS_AN)) { pass 2i32; }
+    if ((slots[7i64].kind != CLS_L) || (slots[8i64].kind != CLS_L) || (slots[9i64].kind != CLS_L)) { pass 3i32; }
+    if ((slots[10i64].kind != CLS_L) || (slots[11i64].kind != CLS_L) || (slots[12i64].kind != CLS_L)) { pass 4i32; }
+    if ((slots[13i64].kind != CLS_ON) || (slots[14i64].kind != CLS_R) || (slots[15i64].kind != CLS_ON)) { pass 5i32; }
+    if ((slots[16i64].kind != CLS_L) || (slots[17i64].kind != CLS_L) || (slots[18i64].kind != CLS_R)) { pass 6i32; }
+    // Verify props (original class) and level were preserved untouched.
+    if (((slots[0i64].props & PROP_CLASS) != CLS_NSM) || ((slots[3i64].props & PROP_CLASS) != CLS_AL)) { pass 7i32; }
+    pass 0i32;
+};
+
+func:test_unit = int32() never fails {
+    // Empty sequence and empty chars are safe no-ops.
+    List<CharSlot>:c = raw filled(4i64, raw slot_of_cls(CLS_NSM));
+    List<int32>:s = raw filled(4i64, 0i32);
+    drop resolve_weak_w1_w7(c[0i64...0i64], s[0i64...0i64], CLS_L);
+    drop resolve_weak_w1_w7(c[0i64...4i64], s[0i64...0i64], CLS_R);
+
+    // W1: all 4 isolate classes (LRI, RLI, FSI, PDI) turn following NSMs into ON.
+    uint8[4]:isos = [CLS_LRI, CLS_RLI, CLS_FSI, CLS_PDI];
+    int64:j = 0i64;
+    while (j < 4i64) decreases (4i64 - j) {
+        c[0i64] = raw slot_of_cls(isos[j]);
+        c[1i64] = raw slot_of_cls(CLS_NSM);
+        c[2i64] = raw slot_of_cls(CLS_NSM);
+        s[0i64] = 0i32;
+        s[1i64] = 1i32;
+        s[2i64] = 2i32;
+        drop resolve_weak_w1_w7(c[0i64...3i64], s[0i64...3i64], CLS_R);
+        if ((c[1i64].kind != CLS_ON) || (c[2i64].kind != CLS_ON)) { pass 20i32; }
+        j = j + 1i64;
+    }
+
+    // W1: NSM at start takes sos (R when sos=R), and W7 keeps EN as EN under sos=R.
+    c[0i64] = raw slot_of_cls(CLS_NSM);
+    c[1i64] = raw slot_of_cls(CLS_EN);
+    s[0i64] = 0i32;
+    s[1i64] = 1i32;
+    drop resolve_weak_w1_w7(c[0i64...2i64], s[0i64...2i64], CLS_R);
+    if ((c[0i64].kind != CLS_R) || (c[1i64].kind != CLS_EN)) { pass 21i32; }
+
+    // Non-contiguous IRS indices (simulating chained BD13 runs skipping middle slots).
+    c[0i64] = raw slot_of_cls(CLS_EN);
+    c[1i64] = raw slot_of_cls(CLS_AL);   // inner isolate slot, NOT in seq!
+    c[2i64] = raw slot_of_cls(CLS_ES);
+    c[3i64] = raw slot_of_cls(CLS_EN);
+    s[0i64] = 0i32;
+    s[1i64] = 2i32;
+    s[2i64] = 3i32;
+    drop resolve_weak_w1_w7(c[0i64...4i64], s[0i64...3i64], CLS_R);
+    if ((c[0i64].kind != CLS_EN) || (c[1i64].kind != CLS_AL) || (c[2i64].kind != CLS_EN) || (c[3i64].kind != CLS_EN)) {
+        pass 22i32;
+    }
+    pass 0i32;
+};
+
+// --- Batch & benchmark helpers ---
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    fixed uint8[]:raw_bytes = string_bytes(rd.value);
+    buffer:b = buffer_new(raw_bytes.len);
+    int64:i = 0i64;
+    while (i < raw_bytes.len) decreases (raw_bytes.len - i) {
+        b[i] = raw_bytes[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:get_u32_le = int64(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => int64)
+       | ((src[at + 1i64] => int64) << 8i64)
+       | ((src[at + 2i64] => int64) << 16i64)
+       | ((src[at + 3i64] => int64) << 24i64);
+};
+
+// Mode "batch":
+// Input:  u32 count, count * (u8 para_level, u32 len, len BidiClass bytes).
+// Output: count * (len * u8 resolved_kind_after_W7; 255u8 at X9-removed positions).
+func:run_batch = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 40i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw get_u32_le(blob, 0i64);
+
+    // Pre-size output buffer.
+    int64:at = 4i64;
+    int64:total_out = 0i64;
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:n = raw get_u32_le(blob, at + 1i64);
+        total_out = total_out + n;
+        at = at + 5i64 + n;
+        c = c + 1i64;
+    }
+    if (at != blob.len) { pass 41i32; }
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    buffer:out = buffer_new(is (total_out > 0i64) : total_out : 1i64);
+    int64:w = 0i64;
+    at = 4i64;
+    c = 0i64;
+    while (c < count) decreases (count - c) {
+        uint8:pl = blob[at];
+        int64:n = raw get_u32_le(blob, at + 1i64);
+        at = at + 5i64;
+        Result<NIL>:rv = scratch_reserve(@sess, n);
+        if (rv.is_error) { pass 42i32; }
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            sess.scratch.chars[i] = raw slot_of_cls(blob[at + i]);
+            i = i + 1i64;
+        }
+        at = at + n;
+
+        drop link_isolates(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], sess.scratch.order[0i64...n]);
+        discard(raw resolve_explicit_x1_x8(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], pl));
+        discard(raw apply_x9_mark(sess.scratch.chars[0i64...n]));
+
+        IrsIter:it = raw irs_iter_init(pl);
+        while (it.scan < n) decreases (n - it.scan) {
+            IrsSpan:sp = raw irs_next(
+                @it,
+                sess.scratch.chars[0i64...n],
+                sess.scratch.link[0i64...n],
+                sess.scratch.order[0i64...n]
+            );
+            if (sp.len == 0i64) { break; }
+            drop resolve_weak_w1_w7(
+                sess.scratch.chars[0i64...n],
+                sess.scratch.order[0i64...sp.len],
+                sp.sos
+            );
+        }
+
+        i = 0i64;
+        while (i < n) decreases (n - i) {
+            out[w] = is (sess.scratch.chars[i].level == LEVEL_REMOVED) : LEVEL_REMOVED : sess.scratch.chars[i].kind;
+            w = w + 1i64;
+            i = i + 1i64;
+        }
+        c = c + 1i64;
+    }
+    fixed uint8[]:view = out[0i64...w];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(view.ptr, view.len));
+    pass (is (wr.is_error) : 43i32 : 0i32);
+};
+
+func:parse_int = int64(cstring:s) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) {
+        uint8:ch = s.ptr[i];
+        if ((ch < 48u8) || (ch > 57u8)) { pass -1i64; }
+        v = (v * 10i64) + ((ch - 48u8) => int64);
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:write_line = bool(string:s) never fails {
+    string:line = string_concat(s, "\n");
+    fd:out = 1i32 =>! fd;
+    Result<int64>:w = write(out, line.ptr, line.len);
+    pass (!w.is_error);
+};
+
+// Mode "bench": kind ('e'=ET chains around EN, 'm'=LRI+NSM chains, 's'=EN/ES/CS/AL alternating).
+// Prints 7 measured durations in nanoseconds (after 1 warmup) of resolve_weak_w1_w7.
+func:run_bench = int32(uint8:kind, int64:k) never fails {
+    if (k <= 0i64) { pass 60i32; }
+    int64:n = 4i64 * k;
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    Result<NIL>:rv = scratch_reserve(@sess, n);
+    if (rv.is_error) { pass 61i32; }
+
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        sess.scratch.order[i] = i =>! int32;
+        i = i + 1i64;
+    }
+
+    int64:run = 0i64;
+    int64:checksum = 0i64;
+    while (run < 8i64) decreases (8i64 - run) {
+        i = 0i64;
+        if (kind == 101u8) {                // 'e': (ET ET EN ET)^k
+            while (i < k) decreases (k - i) {
+                sess.scratch.chars[4i64 * i] = raw slot_of_cls(CLS_ET);
+                sess.scratch.chars[(4i64 * i) + 1i64] = raw slot_of_cls(CLS_ET);
+                sess.scratch.chars[(4i64 * i) + 2i64] = raw slot_of_cls(CLS_EN);
+                sess.scratch.chars[(4i64 * i) + 3i64] = raw slot_of_cls(CLS_ET);
+                i = i + 1i64;
+            }
+        } else if (kind == 109u8) {         // 'm': (LRI NSM NSM NSM)^k
+            while (i < k) decreases (k - i) {
+                sess.scratch.chars[4i64 * i] = raw slot_of_cls(CLS_LRI);
+                sess.scratch.chars[(4i64 * i) + 1i64] = raw slot_of_cls(CLS_NSM);
+                sess.scratch.chars[(4i64 * i) + 2i64] = raw slot_of_cls(CLS_NSM);
+                sess.scratch.chars[(4i64 * i) + 3i64] = raw slot_of_cls(CLS_NSM);
+                i = i + 1i64;
+            }
+        } else {                            // 's': (EN ES EN CS)^k
+            while (i < k) decreases (k - i) {
+                sess.scratch.chars[4i64 * i] = raw slot_of_cls(CLS_EN);
+                sess.scratch.chars[(4i64 * i) + 1i64] = raw slot_of_cls(CLS_ES);
+                sess.scratch.chars[(4i64 * i) + 2i64] = raw slot_of_cls(CLS_EN);
+                sess.scratch.chars[(4i64 * i) + 3i64] = raw slot_of_cls(CLS_CS);
+                i = i + 1i64;
+            }
+        }
+
+        int64:t0 = mono_now();
+        drop resolve_weak_w1_w7(sess.scratch.chars[0i64...n], sess.scratch.order[0i64...n], CLS_R);
+        int64:dt = mono_now() - t0;
+        checksum = checksum + (sess.scratch.chars[0i64].kind => int64) + (sess.scratch.chars[n - 1i64].kind => int64);
+        if (run > 0i64) {
+            if (!(raw write_line(int_to_string(dt)))) { pass 62i32; }
+        }
+        run = run + 1i64;
+    }
+    if (checksum < 0i64) { pass 63i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 4i64) {
+        uint8:m = argv[1i64].ptr[0i64];
+        if (m == 98u8) {
+            // Distinguish "batch" ('a' at [1]) vs "bench" ('e' at [1])
+            if ((argv[1i64].len >= 2i64) && (argv[1i64].ptr[1i64] == 97u8)) {
+                exit (raw run_batch(argv[2i64], argv[3i64]));
+            }
+            uint8:kind = argv[2i64].ptr[0i64];
+            int64:k = raw parse_int(argv[3i64]);
+            exit (raw run_bench(kind, k));
+        }
+    }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    exit (raw test_unit());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (BidiParaTooLong)   { exit 1i32; },
+        (BidiNoSlot)        { exit 1i32; },
+        (BidiStaleHandle)   { exit 1i32; },
+        (BidiBadRange)      { exit 1i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

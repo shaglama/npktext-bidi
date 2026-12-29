@@ -1,0 +1,316 @@
+mod:caret_selection;
+
+// WP-13 (Track C, Part 1 of PORT-BIDI-08): Split/dual caret geometry (`caret_edges`) and
+// visual caret stepping (`caret_step_visual`) over caller-supplied caret stops.
+// WP-14 extends this file with Part 2 (`selection_spans` and `caret_from_hit`).
+pub use "./reorder_l1_l4.npk".*;
+use "../session/bidi_session.npk".*;
+
+#[derive(Copy)]
+struct:VisUnit = {
+    int64:idx;
+    uint8:level;
+    bool:found;
+};
+
+// Effective base level (0 or 1) of the current line's visual layout.
+func:line_base_level = uint8(BidiSession->:s, int64:slot) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count)) { pass 0u8; }
+    uint32:fl = s.paras[slot].flags;
+    if (((fl & PARA_PURE_LTR) != 0u32) || ((fl & PARA_CODE_MODE) != 0u32)) { pass 0u8; }
+    int64:lo = s.line.byte_lo;
+    if ((lo >= 0i64) && (lo < s.paras[slot].classes.len) && (s.line.byte_lo < s.line.byte_hi)) {
+        pass (is ((s.paras[slot].classes[lo] & BYTE_SEG_RTL) != 0u8) : 1u8 : 0u8);
+    }
+    pass (is ((s.paras[slot].level & 1u8) != 0u8) : 1u8 : 0u8);
+};
+
+// Visual run index containing the character ending at `byte_off` (`byte_start < byte_off <= byte_end`),
+// or -1 if none exists.
+func:find_run_ending_at = int64(BidiSession->:s, int64:byte_off) never fails {
+    int64:runs = s.line.runs;
+    int64:r = 0i64;
+    while (r < runs) decreases (runs - r) {
+        BidiRun:br = raw line_run_at(s, r);
+        if ((br.byte_start < byte_off) && (byte_off <= br.byte_end)) { pass r; }
+        r = r +% 1i64;
+    }
+    pass -1i64;
+};
+
+// Visual run index containing the character starting at `byte_off` (`byte_start <= byte_off < byte_end`),
+// or -1 if none exists.
+func:find_run_starting_at = int64(BidiSession->:s, int64:byte_off) never fails {
+    int64:runs = s.line.runs;
+    int64:r = 0i64;
+    while (r < runs) decreases (runs - r) {
+        BidiRun:br = raw line_run_at(s, r);
+        if ((br.byte_start <= byte_off) && (byte_off < br.byte_end)) { pass r; }
+        r = r +% 1i64;
+    }
+    pass -1i64;
+};
+
+func:caret_edges_body = CaretVisual(BidiSession->:s, int64:slot, int64:byte_off) never fails {
+    uint8:plvl = raw line_base_level(s, slot);
+    RunDir:pdir = is (plvl != 0u8) : RunDir.Rtl : RunDir.Ltr;
+    int64:runs = s.line.runs;
+    int64:lo = s.line.byte_lo;
+    int64:hi = s.line.byte_hi;
+
+    // Empty line: single non-split caret at LineStart in paragraph direction.
+    if (runs <= 0i64) {
+        CaretEdge:e0 = CaretEdge{ kind: EdgeKind.LineStart, run_idx: -1i32, byte_off: byte_off, dir: pdir };
+        pass CaretVisual{ primary: e0, secondary: e0, is_split: false };
+    }
+
+    // Pure-LTR non-empty line: single run 0 [lo, hi), level 0 Ltr -> never split.
+    if ((slot >= 0i64) && (slot < s.paras.count) && ((s.paras[slot].flags & PARA_PURE_LTR) != 0u32)) {
+        CaretEdge:el = CaretEdge{ kind: EdgeKind.InRun, run_idx: 0i32, byte_off: byte_off, dir: RunDir.Ltr };
+        pass CaretVisual{ primary: el, secondary: el, is_split: false };
+    }
+
+    // Trailing edge of character ending at `byte_off` (or LineStart at `lo`).
+    int64:r_a = is (byte_off > lo) : (raw find_run_ending_at(s, byte_off)) : -1i64;
+    CaretEdge:edge_a = CaretEdge{ kind: EdgeKind.LineStart, run_idx: -1i32, byte_off: lo, dir: pdir };
+    uint8:lvl_a = plvl;
+    int64:pos_a = is (plvl != 0u8) : runs : 0i64;
+    if (r_a >= 0i64) {
+        BidiRun:ba = raw line_run_at(s, r_a);
+        edge_a = CaretEdge{ kind: EdgeKind.InRun, run_idx: r_a =>! int32, byte_off: byte_off, dir: ba.dir };
+        lvl_a = ba.level;
+        pos_a = is (ba.dir == RunDir.Ltr) : (r_a +% 1i64) : r_a;
+    }
+
+    // Leading edge of character starting at `byte_off` (or LineEnd at `hi`).
+    int64:r_b = is (byte_off < hi) : (raw find_run_starting_at(s, byte_off)) : -1i64;
+    CaretEdge:edge_b = CaretEdge{ kind: EdgeKind.LineEnd, run_idx: -1i32, byte_off: hi, dir: pdir };
+    uint8:lvl_b = plvl;
+    int64:pos_b = is (plvl != 0u8) : 0i64 : runs;
+    if (r_b >= 0i64) {
+        BidiRun:bb = raw line_run_at(s, r_b);
+        edge_b = CaretEdge{ kind: EdgeKind.InRun, run_idx: r_b =>! int32, byte_off: byte_off, dir: bb.dir };
+        lvl_b = bb.level;
+        pos_b = is (bb.dir == RunDir.Ltr) : r_b : (r_b +% 1i64);
+    }
+
+    // Same run: interior offset, single caret.
+    if ((r_a >= 0i64) && (r_a == r_b)) {
+        pass CaretVisual{ primary: edge_a, secondary: edge_a, is_split: false };
+    }
+
+    // Coincident visual edges (same visual boundary index and necessarily same direction): single caret.
+    if (pos_a == pos_b) {
+        CaretEdge:chosen = edge_a;
+        if (r_a < 0i64) {
+            chosen = edge_b;
+        } else if (r_b < 0i64) {
+            chosen = edge_a;
+        } else if (lvl_b < lvl_a) {
+            chosen = edge_b;
+        }
+        pass CaretVisual{ primary: chosen, secondary: chosen, is_split: false };
+    }
+
+    // Split caret: primary is the edge with the lower embedding level.
+    if (lvl_a <= lvl_b) {
+        pass CaretVisual{ primary: edge_a, secondary: edge_b, is_split: true };
+    }
+    pass CaretVisual{ primary: edge_b, secondary: edge_a, is_split: true };
+};
+
+// PORT-BIDI-08 public entry: returns the primary and secondary visual caret edges at logical
+// byte offset `byte_off` of line `id`. `is_split` is true exactly when the two edges differ in
+// visual position; primary belongs to the lower embedding level.
+pub func:caret_edges = CaretVisual(BidiSession->:s, LineId:id, int64:byte_off) {
+    relay line_check(s, id);
+    int64:slot = s.line.para;
+    if ((byte_off < s.line.byte_lo) || (byte_off > s.line.byte_hi)
+        || (!(raw para_boundary(s, slot, byte_off)))) {
+        fail BidiBadRange;
+    }
+    pass (raw caret_edges_body(s, slot, byte_off));
+};
+
+// Smallest index in `stops[0..n]` (ascending, `stops.len == n + 1`) with `stops[idx] >= target`.
+func:find_stop_ge = int64(fixed int64[]:stops, int64:n, int64:target) never fails {
+    if ((n <= 0i64) || (n >= stops.len)) { pass 0i64; }
+    int64:lo = 0i64;
+    int64:hi = n;
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = lo +% ((hi -% lo) >> 1i64);
+        if (stops[mid] < target) {
+            lo = mid +% 1i64;
+        } else {
+            hi = mid;
+        }
+    }
+    pass lo;
+};
+
+// Maps a visual unit `u` (byte range `[stops[u], stops[u + 1])`) and its visual side
+// (`right_side == false` -> left edge, `right_side == true` -> right edge) to its CaretPos.
+// Even level: left = (lo, Downstream), right = (hi, Upstream); odd level: reversed.
+func:unit_edge_pos = CaretPos(
+    fixed int64[]:stops, int64:u, uint8:lvl, bool:right_side
+) never fails {
+    if ((u < 0i64) || ((u +% 1i64) >= stops.len)) {
+        pass CaretPos{ byte_off: 0i64, affinity: CaretAffinity.Downstream };
+    }
+    bool:odd = (lvl & 1u8) != 0u8;
+    bool:use_hi = (right_side && (!odd)) || ((!right_side) && odd);
+    if (use_hi) {
+        pass CaretPos{ byte_off: stops[u +% 1i64], affinity: CaretAffinity.Upstream };
+    }
+    pass CaretPos{ byte_off: stops[u], affinity: CaretAffinity.Downstream };
+};
+
+// Locates the `vis_idx`-th unit (0 <= vis_idx < n) in visual left-to-right order across the
+// current line's visual runs without allocating or modifying `s.scratch`.
+func:visual_unit_at = VisUnit(
+    BidiSession->:s, fixed int64[]:stops, int64:n, int64:vis_idx
+) never fails {
+    int64:runs = s.line.runs;
+    int64:seen = 0i64;
+    int64:r = 0i64;
+    while (r < runs) decreases (runs - r) {
+        BidiRun:br = raw line_run_at(s, r);
+        int64:u_lo = raw find_stop_ge(stops, n, br.byte_start);
+        int64:u_hi = raw find_stop_ge(stops, n, br.byte_end);
+        int64:cnt = u_hi -% u_lo;
+        if (cnt > 0i64) {
+            if ((vis_idx >= seen) && (vis_idx < (seen +% cnt))) {
+                int64:off = vis_idx -% seen;
+                bool:odd = (br.level & 1u8) != 0u8;
+                int64:u = is (odd) : (u_hi -% 1i64 -% off) : (u_lo +% off);
+                pass VisUnit{ idx: u, level: br.level, found: true };
+            }
+            seen = seen +% cnt;
+        }
+        r = r +% 1i64;
+    }
+    pass VisUnit{ idx: 0i64, level: 0u8, found: false };
+};
+
+// Finds the current visual stop index (0..n) for logical stop `pos_k` and `affinity`.
+func:caret_to_visual_stop = int64(
+    BidiSession->:s, int64:slot, fixed int64[]:stops, int64:n, int64:pos_k, CaretAffinity:aff
+) never fails {
+    uint8:plvl = raw line_base_level(s, slot);
+    int64:target_u = -1i64;
+    if (aff == CaretAffinity.Downstream) {
+        if (pos_k < n) {
+            target_u = pos_k;
+        } else {
+            // LineEnd (no character starts at line_hi)
+            pass (is (plvl != 0u8) : 0i64 : n);
+        }
+    } else {
+        if (pos_k > 0i64) {
+            target_u = pos_k -% 1i64;
+        } else {
+            // LineStart (no character ends at line_lo)
+            pass (is (plvl != 0u8) : n : 0i64);
+        }
+    }
+
+    int64:runs = s.line.runs;
+    int64:seen = 0i64;
+    int64:r = 0i64;
+    while (r < runs) decreases (runs - r) {
+        BidiRun:br = raw line_run_at(s, r);
+        int64:u_lo = raw find_stop_ge(stops, n, br.byte_start);
+        int64:u_hi = raw find_stop_ge(stops, n, br.byte_end);
+        int64:cnt = u_hi -% u_lo;
+        if (cnt > 0i64) {
+            if ((target_u >= u_lo) && (target_u < u_hi)) {
+                bool:odd = (br.level & 1u8) != 0u8;
+                int64:pos_u = is (odd) : (seen +% (u_hi -% 1i64 -% target_u)) : (seen +% (target_u -% u_lo));
+                if (aff == CaretAffinity.Downstream) {
+                    pass (is (odd) : (pos_u +% 1i64) : pos_u);
+                }
+                pass (is (odd) : pos_u : (pos_u +% 1i64));
+            }
+            seen = seen +% cnt;
+        }
+        r = r +% 1i64;
+    }
+    pass 0i64;
+};
+
+func:caret_step_visual_body = CaretPos(
+    BidiSession->:s, int64:slot, CaretPos:pos, bool:to_right,
+    fixed int64[]:stops, int64:n, int64:pos_k
+) never fails {
+    if ((n <= 0i64) || (n >= stops.len)) { pass pos; }
+
+    // Pure-LTR O(1) fast path: all units are level 0 in logical order.
+    if ((slot >= 0i64) && (slot < s.paras.count) && ((s.paras[slot].flags & PARA_PURE_LTR) != 0u32)) {
+        int64:v = pos_k;
+        if (to_right) {
+            if (v >= n) { pass pos; }
+            int64:nv = v +% 1i64;
+            pass CaretPos{ byte_off: stops[nv], affinity: CaretAffinity.Upstream };
+        }
+        if (v <= 0i64) { pass pos; }
+        int64:nv = v -% 1i64;
+        if (nv == 0i64) {
+            pass CaretPos{ byte_off: stops[0i64], affinity: CaretAffinity.Downstream };
+        }
+        pass CaretPos{ byte_off: stops[nv], affinity: CaretAffinity.Upstream };
+    }
+
+    int64:cur_v = raw caret_to_visual_stop(s, slot, stops, n, pos_k, pos.affinity);
+    int64:next_v = cur_v;
+    if (to_right) {
+        if (cur_v >= n) { pass pos; }
+        next_v = cur_v +% 1i64;
+    } else {
+        if (cur_v <= 0i64) { pass pos; }
+        next_v = cur_v -% 1i64;
+    }
+
+    if (next_v == 0i64) {
+        VisUnit:vr = raw visual_unit_at(s, stops, n, 0i64);
+        pass (raw unit_edge_pos(stops, vr.idx, vr.level, false));
+    }
+    if (next_v == n) {
+        VisUnit:vl = raw visual_unit_at(s, stops, n, n -% 1i64);
+        pass (raw unit_edge_pos(stops, vl.idx, vl.level, true));
+    }
+    VisUnit:vl = raw visual_unit_at(s, stops, n, next_v -% 1i64);
+    VisUnit:vr = raw visual_unit_at(s, stops, n, next_v);
+    if (vl.level <= vr.level) {
+        pass (raw unit_edge_pos(stops, vl.idx, vl.level, true));
+    }
+    pass (raw unit_edge_pos(stops, vr.idx, vr.level, false));
+};
+
+// PORT-BIDI-08 public entry: moves `pos` one visual stop right (`to_right == true`) or left
+// (`to_right == false`) over caller-supplied ascending `stops` (including both line ends).
+// Returns `pos` unchanged at the visual end of the line. Fails with BidiStaleHandle or
+// BidiBadRange if `id` is stale, `stops` is invalid/unsorted, or `pos.byte_off` is not a stop.
+pub func:caret_step_visual = CaretPos(
+    BidiSession->:s, LineId:id, CaretPos:pos, bool:to_right, fixed int64[]:stops
+) {
+    relay line_check(s, id);
+    int64:slot = s.line.para;
+    if (stops.len <= 0i64) { fail BidiBadRange; }
+    int64:n = stops.len -% 1i64;
+    if ((stops[0i64] != s.line.byte_lo) || (stops[n] != s.line.byte_hi)) {
+        fail BidiBadRange;
+    }
+
+    int64:pos_k = -1i64;
+    int64:i = 0i64;
+    while (i <= n) decreases (n - i + 1i64) {
+        int64:st = stops[i];
+        if ((i > 0i64) && (st <= stops[i -% 1i64])) { fail BidiBadRange; }
+        if (!(raw para_boundary(s, slot, st))) { fail BidiBadRange; }
+        if (st == pos.byte_off) { pos_k = i; }
+        i = i +% 1i64;
+    }
+    if (pos_k < 0i64) { fail BidiBadRange; }
+
+    pass (raw caret_step_visual_body(s, slot, pos, to_right, stops, n, pos_k));
+};

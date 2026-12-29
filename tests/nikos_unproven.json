@@ -47,6 +47,12 @@
     ],
     "unproven": {}
   },
+  "wp13_caret": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
+  },
   "wp15_trojan": {
     "domains": [
       "interval"

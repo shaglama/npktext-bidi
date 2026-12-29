@@ -1,0 +1,598 @@
+// WP-12 (PORT-BIDI-07, AT-BIDI-13): Visual-order paginated `line_runs` emitter
+// (ascending logical byte slices for npktext-shape, zero double-reversal) and
+// UAX #9 L4 mirror iterator (`mirror_iter_init`, `mirror_iter_next`, `line_run_mirrors`).
+// Arguments:
+//   none                      -> NIKOS proof harnesses + PORT-BIDI-07/L4 unit tests
+//   handoff in_file out_file  -> 1,000+ mixed English/Arabic/Hebrew/mirror lines + wrapped cuts
+//   mirrors in_file out_file  -> exhaustive sweep of all Unicode 18.0.0 Bidi_Mirrored=Y code points
+mod:wp12_runs_l4;
+
+use "../../src/session/bidi_session.npk".*;
+use "../../src/layout/reorder_l1_l4.npk".*;
+
+// NIKOS forgets the values while runtime keeps them: no square leaves 3 mod 7.
+func:veil_bytes = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((i * i) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
+    int64:v = n;
+    int64:i = lo;
+    while (i <= hi) decreases (hi - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:full_runs_l4_steps = int32(
+    BidiSession->:s, fixed uint8[]:utf8, int64:lo, int64:hi
+) never fails {
+    Result<ParaId>:rp = analyze_paragraph(s, utf8, ParagraphDir.AutoRtl);
+    if (rp.is_error) { pass 1i32; }
+    if (s.paras.count != 1i64) { pass 21i32; }
+    if (s.paras[0i64].levels.len != 64i64) { pass 22i32; }
+    if (s.paras[0i64].classes.len != 64i64) { pass 23i32; }
+    if (s.scratch.chars.count != 64i64) { pass 24i32; }
+    if (s.scratch.link.count != 64i64) { pass 25i32; }
+    if (s.scratch.order.count != 64i64) { pass 26i32; }
+    if (s.scratch.pair.count != 64i64) { pass 27i32; }
+    if (s.scratch.strong_l.count != 64i64) { pass 28i32; }
+    if (s.scratch.strong_r.count != 64i64) { pass 29i32; }
+    ParaId:para_id = rp.value;
+
+    Result<LineId>:rl = reorder_line(s, para_id, lo, hi);
+    if (rl.is_error) { pass 3i32; }
+    if (s.paras.count != 1i64) { pass 41i32; }
+    if (s.paras[0i64].levels.len != 64i64) { pass 42i32; }
+    if (s.paras[0i64].classes.len != 64i64) { pass 43i32; }
+    if (s.scratch.chars.count != 64i64) { pass 44i32; }
+    if (s.scratch.link.count != 64i64) { pass 45i32; }
+    if (s.scratch.order.count != 64i64) { pass 46i32; }
+    if (s.scratch.pair.count != 64i64) { pass 47i32; }
+    if (s.scratch.strong_l.count != 64i64) { pass 48i32; }
+    if (s.scratch.strong_r.count != 64i64) { pass 49i32; }
+    LineId:lid = rl.value;
+
+    Result<int64>:rc = line_run_count(s, lid);
+    if (rc.is_error) { pass 5i32; }
+    int64:total = rc.value;
+    if (total < 2i64) { pass 6i32; }
+
+    // Paginate line_runs in 2-run pages up to total (exercises multi-page + exact stop).
+    BidiRun[2]:rpage = [];
+    int64:first = 0i64;
+    int64:seen_runs = 0i64;
+    while (first < total) decreases (total - first) {
+        Result<int64>:rn = line_runs(s, lid, first, rpage[0i64...2i64]);
+        if (rn.is_error) { pass 7i32; }
+        int64:got = rn.value;
+        if (got <= 0i64) { break; }
+        seen_runs = seen_runs +% got;
+        first = first +% got;
+    }
+    if (seen_runs != total) { pass 8i32; }
+    // Verify exact pagination end (first == total -> 0).
+    Result<int64>:rend = line_runs(s, lid, total, rpage[0i64...2i64]);
+    if (rend.is_error) { pass 9i32; }
+    if (rend.value != 0i64) { pass 10i32; }
+
+    // Exercise line_run_mirrors (both mirrored RTL run and non-mirrored / LTR runs).
+    MirrorItem[2]:mpage = [];
+    int64:ri = 0i64;
+    int64:total_mirrors = 0i64;
+    while (ri < total) decreases (total - ri) {
+        BidiRun:r = raw line_run_at(s, ri);
+        Result<int64>:rm = line_run_mirrors(s, lid, ri, utf8, r.byte_start, mpage[0i64...2i64]);
+        if (rm.is_error) { pass 11i32; }
+        total_mirrors = total_mirrors +% rm.value;
+        // Also exercise mirror_iter_init + mirror_iter_next directly (both active and inactive).
+        MirrorIter:it = raw mirror_iter_init(r, utf8.len);
+        MirrorItem:item = MirrorItem{
+            byte_start: 0i64, byte_end: 0i64, orig_cp: 0u32, mirrored_cp: 0u32, has_cp_mirror: false
+        };
+        int64:steps = 0i64;
+        while (steps < 8i64) decreases (8i64 - steps) {
+            if (!(raw mirror_iter_next(@it, utf8, @item))) { break; }
+            steps = steps +% 1i64;
+        }
+        ri = ri +% 1i64;
+    }
+    if (total_mirrors < 2i64) { pass 12i32; }
+
+    Result<NIL>:rel = release_paragraph(s, para_id);
+    if (rel.is_error) { pass 13i32; }
+    pass 0i32;
+};
+
+// Harness 1: proves line_runs, line_run_mirrors, mirror_iter_init, and mirror_iter_next SAFE
+// over symbolic bytes and symbolic line slice [lo, hi) with mirrored paired + rtlm-only chars.
+pub func:nikos_proof_harness = int32() never fails {
+    BidiLimits:lim = BidiLimits{
+        max_para_bytes: 128i64,
+        max_scratch_bytes: 4096i64,
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s = raw session_init(lim);
+
+    buffer:buf = buffer_new(14i64);
+    // "\u05d0(\u222b)a\u05d1 " -> RTL run with '(' (cp-mirrored), U+222B INTEGRAL (rtlm-only), ')' (cp-mirrored),
+    // LTR run with 'a', RTL run with '\u05d1', and trailing ' ' (L1 reset)!
+    buf[0i64]  = 215u8; buf[1i64]  = 144u8;          // U+05D0 Hebrew Alef (R)
+    buf[2i64]  = 40u8;                               // '(' (mirrored -> ')')
+    buf[3i64]  = 226u8; buf[4i64]  = 136u8; buf[5i64] = 171u8;  // U+222B INTEGRAL (mirrored, rtlm-only)
+    buf[6i64]  = 41u8;                               // ')' (mirrored -> '(')
+    buf[7i64]  = 97u8;                               // 'a' (L -> level 2 LTR run)
+    buf[8i64]  = 40u8;                               // '(' inside LTR run? No, between 'a' and Alef -> N1/N2 lvl 1
+    buf[9i64]  = 98u8;                               // 'b' (L -> 'a(b' is one LTR level 2 run with '('!)
+    buf[10i64] = 215u8; buf[11i64] = 145u8;          // U+05D1 Hebrew Bet (R)
+    buf[12i64] = 91u8;                               // '[' (mirrored -> ']')
+    buf[13i64] = 32u8;                               // ' ' (trailing WS)
+    drop veil_bytes(buf[0i64...14i64]);
+
+    int64:lo = raw veil_range(0i64, 0i64, 14i64);
+    int64:hi = raw veil_range(14i64, 0i64, 14i64);
+    if (lo < 0i64) { pass 91i32; }
+    if (lo > 14i64) { pass 92i32; }
+    if (hi < lo) { pass 93i32; }
+    if (hi > 14i64) { pass 94i32; }
+    int32:rc = raw full_runs_l4_steps(@s, buf[0i64...14i64], lo, hi);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+// Harness 2: proves pure-LTR line_runs and line_run_mirrors keep O(1) memory (0 scratch/retained).
+pub func:nikos_pure_runs = int32() never fails {
+    BidiLimits:lim = BidiLimits{
+        max_para_bytes: 64i64,
+        max_scratch_bytes: 4096i64,
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s = raw session_init(lim);
+    buffer:asc = buffer_new(8i64);
+    asc[0i64] = 40u8; asc[1i64] = 97u8; asc[2i64] = 98u8; asc[3i64] = 41u8;
+    asc[4i64] = 91u8; asc[5i64] = 99u8; asc[6i64] = 93u8; asc[7i64] = 32u8;
+    drop veil_bytes(asc[0i64...8i64]);
+
+    Result<ParaId>:rp = para_open_ltr(@s, 8i64);
+    if (rp.is_error) { pass 1i32; }
+    int64:lo = raw veil_range(0i64, 0i64, 8i64);
+    int64:hi = raw veil_range(8i64, 0i64, 8i64);
+    if (lo < 0i64) { pass 81i32; }
+    if (lo > 8i64) { pass 82i32; }
+    if (hi < lo) { pass 83i32; }
+    if (hi > 8i64) { pass 84i32; }
+
+    Result<LineId>:rl = reorder_line(@s, rp.value, lo, hi);
+    if (rl.is_error) { pass 2i32; }
+    BidiRun[2]:rpage = [];
+    Result<int64>:rn = line_runs(@s, rl.value, 0i64, rpage[0i64...2i64]);
+    if (rn.is_error) { pass 3i32; }
+    if (rn.value != 1i64) { pass 4i32; }
+    if ((rpage[0i64].byte_start != 0i64) || (rpage[0i64].byte_end != 8i64) || (rpage[0i64].dir != RunDir.Ltr)) {
+        pass 5i32;
+    }
+    MirrorItem[2]:mpage = [];
+    Result<int64>:rm = line_run_mirrors(@s, rl.value, 0i64, asc[0i64...8i64], 0i64, mpage[0i64...2i64]);
+    if (rm.is_error) { pass 6i32; }
+    if (rm.value != 0i64) { pass 7i32; }
+    if ((s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 8i32; }
+    Result<NIL>:rel = release_paragraph(@s, rp.value);
+    if (rel.is_error) { pass 9i32; }
+    pass 0i32;
+};
+
+func:test_unit = int32() never fails {
+    BidiSession:s = raw session_init(BIDI_DEFAULT_LIMITS);
+
+    // 1. PORT-BIDI-07 complete 9-function surface check via reorder_l1_l4 alone!
+    buffer:two = buffer_new(11i64);
+    // "a(b)\n\u05d0(\u222b)" -> 4 + 1 + 2 + 1 + 3 = 11 bytes
+    two[0i64] = 97u8; two[1i64] = 40u8; two[2i64] = 98u8; two[3i64] = 41u8; two[4i64] = 10u8;
+    two[5i64] = 215u8; two[6i64] = 144u8; two[7i64] = 40u8;
+    two[8i64] = 226u8; two[9i64] = 136u8; two[10i64] = 171u8;
+    Result<int64>:brk = next_paragraph_break(two[0i64...11i64], 0i64);
+    if (brk.is_error) { pass 20i32; }
+    if (brk.value != 5i64) { pass 20i32; }
+
+    // Pure-LTR first paragraph "a(b)\n"
+    Result<ParaId>:rp0 = analyze_paragraph(@s, two[0i64...5i64], ParagraphDir.AutoLtr);
+    if (rp0.is_error) { pass 21i32; }
+    Result<uint8>:pl0 = paragraph_level(@s, rp0.value);
+    if (pl0.is_error) { pass 22i32; }
+    if (pl0.value != 0u8) { pass 22i32; }
+    Result<uint32>:pf0 = paragraph_flags(@s, rp0.value);
+    if (pf0.is_error) { pass 23i32; }
+    if ((pf0.value & PARA_PURE_LTR) == 0u32) { pass 23i32; }
+    BidiRun[4]:pr0 = [];
+    Result<int64>:prc0 = paragraph_level_runs(@s, rp0.value, 0i64, 5i64, pr0[0i64...4i64]);
+    if (prc0.is_error) { pass 24i32; }
+    if (prc0.value != 1i64) { pass 24i32; }
+
+    // Empty line & pure-LTR line_runs error contracts
+    Result<LineId>:rl_emp = reorder_line(@s, rp0.value, 2i64, 2i64);
+    if (rl_emp.is_error) { pass 25i32; }
+    Result<int64>:re0 = line_runs(@s, rl_emp.value, 0i64, pr0[0i64...4i64]);
+    if (re0.is_error) { pass 26i32; }
+    if (re0.value != 0i64) { pass 26i32; }
+    Result<int64>:re_bad = line_runs(@s, rl_emp.value, 1i64, pr0[0i64...4i64]);
+    if (!re_bad.is_error) { pass 27i32; }
+    Result<int64>:re_neg = line_runs(@s, rl_emp.value, -1i64, pr0[0i64...4i64]);
+    if (!re_neg.is_error) { pass 28i32; }
+
+    Result<LineId>:rl_ltr = reorder_line(@s, rp0.value, 0i64, 5i64);
+    if (rl_ltr.is_error) { pass 29i32; }
+    // Stale LineId rejected by both line_runs and line_run_mirrors
+    Result<int64>:rs_stale = line_runs(@s, rl_emp.value, 0i64, pr0[0i64...4i64]);
+    if (!rs_stale.is_error) { pass 30i32; }
+    MirrorItem[4]:m_out = [];
+    Result<int64>:rm_stale = line_run_mirrors(@s, rl_emp.value, 0i64, two[0i64...5i64], 0i64, m_out[0i64...4i64]);
+    if (!rm_stale.is_error) { pass 31i32; }
+
+    // Zero-length out slice returns 0 (valid range, no error)
+    Result<int64>:rzero = line_runs(@s, rl_ltr.value, 0i64, pr0[0i64...0i64]);
+    if (rzero.is_error) { pass 32i32; }
+    if (rzero.value != 0i64) { pass 32i32; }
+    // LTR run containing '(' and ')' yields 0 mirrors
+    Result<int64>:rm_ltr = line_run_mirrors(@s, rl_ltr.value, 0i64, two[0i64...5i64], 0i64, m_out[0i64...4i64]);
+    if (rm_ltr.is_error) { pass 33i32; }
+    if (rm_ltr.value != 0i64) { pass 33i32; }
+    if ((s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 34i32; }
+    Result<NIL>:rrel0 = release_paragraph(@s, rp0.value);
+    if (rrel0.is_error) { pass 35i32; }
+
+    // 2. RTL second paragraph "\u05d0(\u222b)" (6 bytes): mirrors '(' -> ')' (cp) and U+222B (rtlm-only)
+    fixed uint8[]:rtl_utf8 = two[5i64...11i64];
+    Result<ParaId>:rp1 = analyze_paragraph(@s, rtl_utf8, ParagraphDir.AutoLtr);
+    if (rp1.is_error) { pass 36i32; }
+    Result<LineId>:rl1 = reorder_line(@s, rp1.value, 0i64, 6i64);
+    if (rl1.is_error) { pass 37i32; }
+    Result<int64>:rc1 = line_run_count(@s, rl1.value);
+    if (rc1.is_error) { pass 38i32; }
+    if (rc1.value != 1i64) { pass 38i32; }
+
+    // Error contracts on line_run_mirrors: bad run_idx, short utf8, bad from_byte, mid-UTF-8 from_byte
+    Result<int64>:e_rneg = line_run_mirrors(@s, rl1.value, -1i64, rtl_utf8, 0i64, m_out[0i64...4i64]);
+    if (!e_rneg.is_error) { pass 39i32; }
+    Result<int64>:e_rhi = line_run_mirrors(@s, rl1.value, 1i64, rtl_utf8, 0i64, m_out[0i64...4i64]);
+    if (!e_rhi.is_error) { pass 40i32; }
+    Result<int64>:e_short = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8[0i64...5i64], 0i64, m_out[0i64...4i64]);
+    if (!e_short.is_error) { pass 41i32; }
+    Result<int64>:e_fneg = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8, -1i64, m_out[0i64...4i64]);
+    if (!e_fneg.is_error) { pass 42i32; }
+    Result<int64>:e_fhi = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8, 7i64, m_out[0i64...4i64]);
+    if (!e_fhi.is_error) { pass 43i32; }
+    Result<int64>:e_mid = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8, 1i64, m_out[0i64...4i64]); // mid-Alef!
+    if (!e_mid.is_error) { pass 44i32; }
+    // Zero-length out slice returns 0; from_byte == run.byte_end returns 0
+    Result<int64>:rm_zout = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8, 0i64, m_out[0i64...0i64]);
+    if (rm_zout.is_error) { pass 45i32; }
+    if (rm_zout.value != 0i64) { pass 45i32; }
+    Result<int64>:rm_end = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8, 6i64, m_out[0i64...4i64]);
+    if (rm_end.is_error) { pass 46i32; }
+    if (rm_end.value != 0i64) { pass 46i32; }
+
+    // Paginate line_run_mirrors 1 item at a time!
+    Result<int64>:m1 = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8, 0i64, m_out[0i64...1i64]);
+    if (m1.is_error) { pass 47i32; }
+    if (m1.value != 1i64) { pass 47i32; }
+    if ((m_out[0i64].byte_start != 2i64) || (m_out[0i64].byte_end != 3i64)
+        || (m_out[0i64].orig_cp != 40u32) || (m_out[0i64].mirrored_cp != 41u32) || (!m_out[0i64].has_cp_mirror)) {
+        pass 48i32;
+    }
+    Result<int64>:m2 = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8, m_out[0i64].byte_end, m_out[0i64...1i64]);
+    if (m2.is_error) { pass 49i32; }
+    if (m2.value != 1i64) { pass 49i32; }
+    if ((m_out[0i64].byte_start != 3i64) || (m_out[0i64].byte_end != 6i64)
+        || (m_out[0i64].orig_cp != 8747u32) || (m_out[0i64].mirrored_cp != 8747u32) || m_out[0i64].has_cp_mirror) {
+        pass 50i32;
+    }
+    Result<int64>:m3 = line_run_mirrors(@s, rl1.value, 0i64, rtl_utf8, m_out[0i64].byte_end, m_out[0i64...1i64]);
+    if (m3.is_error) { pass 51i32; }
+    if (m3.value != 0i64) { pass 51i32; }
+
+    // 3. Standalone MirrorIter works on manually constructed RTL BidiRun (even with flags == 0)
+    //    and rejects invalid/even-level runs.
+    BidiRun:manual_rtl = BidiRun{ byte_start: 0i64, byte_end: 6i64, level: 1u8, dir: RunDir.Rtl, flags: 0u8 };
+    MirrorIter:mit = raw mirror_iter_init(manual_rtl, 6i64);
+    MirrorItem:mi = MirrorItem{ byte_start: 0i64, byte_end: 0i64, orig_cp: 0u32, mirrored_cp: 0u32, has_cp_mirror: false };
+    if (!(raw mirror_iter_next(@mit, rtl_utf8, @mi))) { pass 52i32; }
+    if ((mi.orig_cp != 40u32) || (mi.mirrored_cp != 41u32)) { pass 53i32; }
+    if (!(raw mirror_iter_next(@mit, rtl_utf8, @mi))) { pass 54i32; }
+    if ((mi.orig_cp != 8747u32) || (mi.mirrored_cp != 8747u32) || mi.has_cp_mirror) { pass 55i32; }
+    if (raw mirror_iter_next(@mit, rtl_utf8, @mi)) { pass 56i32; }
+
+    BidiRun:bad_even = BidiRun{ byte_start: 0i64, byte_end: 6i64, level: 2u8, dir: RunDir.Rtl, flags: RUN_HAS_MIRRORED };
+    MirrorIter:bit = raw mirror_iter_init(bad_even, 6i64);
+    if (bit.active || (raw mirror_iter_next(@bit, rtl_utf8, @mi))) { pass 57i32; }
+
+    BidiRun:bad_ltr = BidiRun{ byte_start: 0i64, byte_end: 6i64, level: 1u8, dir: RunDir.Ltr, flags: RUN_HAS_MIRRORED };
+    MirrorIter:lit = raw mirror_iter_init(bad_ltr, 6i64);
+    if (lit.active || (raw mirror_iter_next(@lit, rtl_utf8, @mi))) { pass 57i32; }
+
+    BidiRun:bad_oob = BidiRun{ byte_start: 0i64, byte_end: 9i64, level: 1u8, dir: RunDir.Rtl, flags: RUN_HAS_MIRRORED };
+    MirrorIter:oit = raw mirror_iter_init(bad_oob, 6i64);
+    if (oit.active || (raw mirror_iter_next(@oit, rtl_utf8, @mi))) { pass 58i32; }
+
+    Result<NIL>:rrel1 = release_paragraph(@s, rp1.value);
+    if (rrel1.is_error) { pass 59i32; }
+    pass 0i32;
+};
+
+// --- Batch helpers ---
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    fixed uint8[]:raw_bytes = string_bytes(rd.value);
+    buffer:b = buffer_new(raw_bytes.len);
+    int64:i = 0i64;
+    while (i < raw_bytes.len) decreases (raw_bytes.len - i) {
+        b[i] = raw_bytes[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:get_u32_le = int64(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => int64)
+       | ((src[at + 1i64] => int64) << 8i64)
+       | ((src[at + 2i64] => int64) << 16i64)
+       | ((src[at + 3i64] => int64) << 24i64);
+};
+
+func:append_u32 = NIL(List<uint8>->:out, uint32:v) never fails {
+    drop list_push(out, (v & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 8u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 16u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 24u32) & 255u32) =>! uint8);
+    pass NIL;
+};
+
+func:save_list = int32(cstring:path, List<uint8>->:out) never fails {
+    buffer:b = buffer_new(is (out.count > 0i64) : out.count : 1i64);
+    int64:i = 0i64;
+    while (i < out.count) decreases (out.count - i) {
+        b[i] = (<-out)[i];
+        i = i + 1i64;
+    }
+    fixed uint8[]:v = b[0i64...out.count];
+    Result<NIL>:wr = write_file(path, string_from_bytes(v.ptr, v.len));
+    pass (is (wr.is_error) : 82i32 : 0i32);
+};
+
+func:same_run = bool(BidiRun:a, BidiRun:b) pure never fails {
+    pass ((a.byte_start == b.byte_start) && (a.byte_end == b.byte_end)
+          && (a.level == b.level) && (a.dir == b.dir) && (a.flags == b.flags));
+};
+
+func:same_mirror = bool(MirrorItem:a, MirrorItem:b) pure never fails {
+    pass ((a.byte_start == b.byte_start) && (a.byte_end == b.byte_end)
+          && (a.orig_cp == b.orig_cp) && (a.mirrored_cp == b.mirrored_cp)
+          && (a.has_cp_mirror == b.has_cp_mirror));
+};
+
+// Mode "handoff": AT-BIDI-13 HarfBuzz handoff & pagination equivalence + L4 mirror agreement.
+// Input:  u32 count, count * (u8 dm, u32 blen, blen utf8, u32 lo, u32 hi).
+// Output: count * (u32 nruns, nruns * (u32 bs, u32 be, u8 lvl, u8 dir, u8 flags,
+//                  u32 nmirrors, nmirrors * (u32 ms, u32 me, u32 orig, u32 mir, u8 has_cp))).
+func:run_handoff = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 60i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw get_u32_le(blob, 0i64);
+    int64:at = 4i64;
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    List<uint8>:out = raw list_init::<uint8>(65536i64);
+    BidiRun[256]:all_runs = [];
+    BidiRun[3]:page3 = [];
+    MirrorItem[256]:all_mir = [];
+    MirrorItem[2]:mpage2 = [];
+
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        uint8:dm = blob[at];
+        int64:blen = raw get_u32_le(blob, at + 1i64);
+        at = at + 5i64;
+        fixed uint8[]:utf8 = blob[at...(at + blen)];
+        at = at + blen;
+        int64:lo = raw get_u32_le(blob, at);
+        int64:hi = raw get_u32_le(blob, at + 4i64);
+        at = at + 8i64;
+
+        ParagraphDir:pdir = is (dm == 0u8) : ParagraphDir.AutoLtr
+            : (is (dm == 1u8) : ParagraphDir.AutoRtl
+            : (is (dm == 2u8) : ParagraphDir.FixedLtr : ParagraphDir.FixedRtl));
+        Result<ParaId>:rp = analyze_paragraph(@sess, utf8, pdir);
+        if (rp.is_error) { pass 61i32; }
+        ParaId:para_id = rp.value;
+
+        Result<LineId>:rl = reorder_line(@sess, para_id, lo, hi);
+        if (rl.is_error) { pass 62i32; }
+        LineId:lid = rl.value;
+
+        Result<int64>:rc = line_run_count(@sess, lid);
+        if (rc.is_error) { pass 63i32; }
+        int64:nruns = rc.value;
+        if (nruns > 256i64) { pass 64i32; }
+
+        // Read all runs at once, then verify page sizes 1 and 3 produce identical results!
+        Result<int64>:rn_all = line_runs(@sess, lid, 0i64, all_runs[0i64...256i64]);
+        if (rn_all.is_error) { pass 65i32; }
+        if (rn_all.value != nruns) { pass 65i32; }
+
+        int64:p_idx = 0i64;
+        while (p_idx < 2i64) decreases (2i64 - p_idx) {
+            int64:psz = is (p_idx == 0i64) : 1i64 : 3i64;
+            int64:first = 0i64;
+            while (first < nruns) decreases (nruns - first) {
+                Result<int64>:rn = line_runs(@sess, lid, first, page3[0i64...psz]);
+                if (rn.is_error) { pass 66i32; }
+                int64:got = rn.value;
+                if (got <= 0i64) { pass 67i32; }
+                int64:k = 0i64;
+                while (k < got) decreases (got - k) {
+                    if (!(raw same_run(page3[k], all_runs[first + k]))) { pass 68i32; }
+                    k = k + 1i64;
+                }
+                first = first + got;
+            }
+            Result<int64>:rstop = line_runs(@sess, lid, nruns, page3[0i64...psz]);
+            if (rstop.is_error) { pass 69i32; }
+            if (rstop.value != 0i64) { pass 69i32; }
+            p_idx = p_idx + 1i64;
+        }
+
+        drop append_u32(@out, nruns =>! uint32);
+        int64:r = 0i64;
+        while (r < nruns) decreases (nruns - r) {
+            BidiRun:br = all_runs[r];
+            drop append_u32(@out, br.byte_start =>! uint32);
+            drop append_u32(@out, br.byte_end =>! uint32);
+            drop list_push(@out, br.level);
+            drop list_push(@out, is (br.dir == RunDir.Rtl) : 1u8 : 0u8);
+            drop list_push(@out, br.flags);
+
+            // Read all L4 mirrors via line_run_mirrors(cap=256), compare with cap=1 pagination
+            // AND standalone MirrorIter!
+            Result<int64>:nm_r = line_run_mirrors(@sess, lid, r, utf8, br.byte_start, all_mir[0i64...256i64]);
+            if (nm_r.is_error) { pass 70i32; }
+            int64:nm = nm_r.value;
+
+            // Verify 1-item pagination of line_run_mirrors matches all_mir[]
+            int64:from_b = br.byte_start;
+            int64:mi = 0i64;
+            while (mi < nm) decreases (nm - mi) {
+                Result<int64>:rm1 = line_run_mirrors(@sess, lid, r, utf8, from_b, mpage2[0i64...1i64]);
+                if (rm1.is_error) { pass 71i32; }
+                if (rm1.value != 1i64) { pass 71i32; }
+                if (!(raw same_mirror(mpage2[0i64], all_mir[mi]))) { pass 72i32; }
+                from_b = mpage2[0i64].byte_end;
+                mi = mi + 1i64;
+            }
+            Result<int64>:rm_end = line_run_mirrors(@sess, lid, r, utf8, from_b, mpage2[0i64...1i64]);
+            if (rm_end.is_error) { pass 73i32; }
+            if (rm_end.value != 0i64) { pass 73i32; }
+
+            // Verify standalone MirrorIter matches all_mir[]
+            MirrorIter:it = raw mirror_iter_init(br, utf8.len);
+            mi = 0i64;
+            while (mi < nm) decreases (nm - mi) {
+                MirrorItem:it_item = MirrorItem{
+                    byte_start: 0i64, byte_end: 0i64, orig_cp: 0u32, mirrored_cp: 0u32, has_cp_mirror: false
+                };
+                if (!(raw mirror_iter_next(@it, utf8, @it_item))) { pass 74i32; }
+                if (!(raw same_mirror(it_item, all_mir[mi]))) { pass 75i32; }
+                mi = mi + 1i64;
+            }
+            MirrorItem:extra = MirrorItem{
+                byte_start: 0i64, byte_end: 0i64, orig_cp: 0u32, mirrored_cp: 0u32, has_cp_mirror: false
+            };
+            if (raw mirror_iter_next(@it, utf8, @extra)) { pass 76i32; }
+
+            drop append_u32(@out, nm =>! uint32);
+            mi = 0i64;
+            while (mi < nm) decreases (nm - mi) {
+                drop append_u32(@out, all_mir[mi].byte_start =>! uint32);
+                drop append_u32(@out, all_mir[mi].byte_end =>! uint32);
+                drop append_u32(@out, all_mir[mi].orig_cp);
+                drop append_u32(@out, all_mir[mi].mirrored_cp);
+                drop list_push(@out, is (all_mir[mi].has_cp_mirror) : 1u8 : 0u8);
+                mi = mi + 1i64;
+            }
+            r = r + 1i64;
+        }
+
+        Result<NIL>:rrel = release_paragraph(@sess, para_id);
+        if (rrel.is_error) { pass 77i32; }
+        c = c + 1i64;
+    }
+    pass (raw save_list(out_path, @out));
+};
+
+// Mode "mirrors": runs MirrorIter over an entire UTF-8 buffer as RTL (lvl 1) and verifies
+// LTR (lvl 0 and lvl 2) yields zero mirrors.
+// Output: u32 count, count * (u32 bs, u32 be, u32 orig_cp, u32 mir_cp, u8 has_cp).
+func:run_mirrors = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    fixed uint8[]:utf8 = file[0i64...file.len];
+
+    // Confirm LTR runs (even levels 0 and 2) emit 0 mirrors on the same buffer!
+    MirrorItem:tmp = MirrorItem{
+        byte_start: 0i64, byte_end: 0i64, orig_cp: 0u32, mirrored_cp: 0u32, has_cp_mirror: false
+    };
+    BidiRun:ltr0 = BidiRun{ byte_start: 0i64, byte_end: utf8.len, level: 0u8, dir: RunDir.Ltr, flags: RUN_HAS_MIRRORED };
+    MirrorIter:it0 = raw mirror_iter_init(ltr0, utf8.len);
+    if (raw mirror_iter_next(@it0, utf8, @tmp)) { pass 80i32; }
+    BidiRun:ltr2 = BidiRun{ byte_start: 0i64, byte_end: utf8.len, level: 2u8, dir: RunDir.Ltr, flags: RUN_HAS_MIRRORED };
+    MirrorIter:it2 = raw mirror_iter_init(ltr2, utf8.len);
+    if (raw mirror_iter_next(@it2, utf8, @tmp)) { pass 81i32; }
+
+    // Stream all mirrors on an RTL (level 1) run
+    BidiRun:rtl1 = BidiRun{ byte_start: 0i64, byte_end: utf8.len, level: 1u8, dir: RunDir.Rtl, flags: RUN_HAS_MIRRORED };
+    MirrorIter:it1 = raw mirror_iter_init(rtl1, utf8.len);
+    List<uint8>:items = raw list_init::<uint8>(16384i64);
+    int64:cnt = 0i64;
+    while (it1.active) decreases (utf8.len - it1.cursor + 1i64) {
+        if (!(raw mirror_iter_next(@it1, utf8, @tmp))) { break; }
+        drop append_u32(@items, tmp.byte_start =>! uint32);
+        drop append_u32(@items, tmp.byte_end =>! uint32);
+        drop append_u32(@items, tmp.orig_cp);
+        drop append_u32(@items, tmp.mirrored_cp);
+        drop list_push(@items, is (tmp.has_cp_mirror) : 1u8 : 0u8);
+        cnt = cnt + 1i64;
+    }
+
+    List<uint8>:out = raw list_init::<uint8>(items.count + 4i64);
+    drop append_u32(@out, cnt =>! uint32);
+    int64:i = 0i64;
+    while (i < items.count) decreases (items.count - i) {
+        drop list_push(@out, items[i]);
+        i = i + 1i64;
+    }
+    pass (raw save_list(out_path, @out));
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 4i64) {
+        uint8:tag = argv[1i64].ptr[0i64];
+        if (tag == 104u8) { exit (raw run_handoff(argv[2i64], argv[3i64])); } // 'h' -> handoff
+        if (tag == 109u8) { exit (raw run_mirrors(argv[2i64], argv[3i64])); } // 'm' -> mirrors
+    }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw nikos_pure_runs();
+    if (rc != 0i32) { exit rc; }
+    exit (raw test_unit());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (BidiParaTooLong)   { exit 1i32; },
+        (BidiNoSlot)        { exit 1i32; },
+        (BidiStaleHandle)   { exit 1i32; },
+        (BidiBadRange)      { exit 1i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

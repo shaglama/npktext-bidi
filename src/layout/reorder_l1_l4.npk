@@ -1,12 +1,14 @@
 mod:reorder_l1_l4;
 
-// WP-11 (Track C, Part 1 of PORT-BIDI-07): Per-wrapped-line UAX #9 rev 52 L1
+// WP-11 + WP-12 (Track C, PORT-BIDI-07): Per-wrapped-line UAX #9 rev 52 L1
 // whitespace/isolate reset (bridging X9-removed chars without mutating ParaSlot),
-// L2 run-level visual reversal, multi-segment line ordering, and logical<->visual
-// character maps.
-// WP-12 extends this file with Part 2 (`line_runs` paginated emitter & L4 mirror iterator).
+// L2 run-level visual reversal, logical<->visual character maps, paginated visual
+// `line_runs` emitter (ascending logical byte slices for npktext-shape), and L4
+// glyph-mirroring iterator.
 pub use "../core/implicit_i1_i2.npk".*;
 use "../session/bidi_session.npk".*;
+use "../session/utf8_fastpath.npk".*;
+use "../ucd/ucd_lookup.npk".*;
 
 fixed uint8:CLS_B   = 10u8;
 fixed uint8:CLS_S   = 11u8;
@@ -491,4 +493,158 @@ pub func:line_visual_char_order = int64(
     pass (raw line_visual_char_order_body(
         s, s.line.para, s.line.byte_lo, s.line.byte_hi, s.line.runs, vis_to_log, log_to_vis
     ));
+};
+
+// --- WP-12 (PORT-BIDI-07 Part 2): Paginated visual BidiRun emitter & L4 mirror iterator ---
+
+func:line_runs_body = int64(
+    BidiSession->:s, int64:first, BidiRun[]:out
+) never fails {
+    int64:total = s.line.runs;
+    if (first < 0i64) { pass 0i64; }
+    if (first >= total) { pass 0i64; }
+    if (out.len <= 0i64) { pass 0i64; }
+
+    int64:n = total -% first;
+    if (n > out.len) { n = out.len; }
+    if (n <= 0i64) { pass 0i64; }
+
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        out[k] = raw line_run_at(s, first +% k);
+        k = k +% 1i64;
+    }
+    pass n;
+};
+
+// PORT-BIDI-07 public entry: writes up to `out.len` visual-order BidiRuns starting at
+// visual run index `first` (`0 <= first <= line_run_count`) and returns how many were
+// written. Each run's `[byte_start, byte_end)` stays in strictly ascending logical UTF-8
+// order so `npktext-shape` never double-reverses RTL text.
+pub func:line_runs = int64(
+    BidiSession->:s, LineId:id, int64:first, BidiRun[]:out
+) {
+    relay line_check(s, id);
+    if ((first < 0i64) || (first > s.line.runs)) { fail BidiBadRange; }
+    pass (raw line_runs_body(s, first, out));
+};
+
+// One UAX #9 L4 mirrored character inside an odd-level (RunDir.Rtl) BidiRun.
+// `has_cp_mirror` is true when BidiMirroring.txt provides a single-codepoint substitute
+// (`mirrored_cp != orig_cp`); when false, `mirrored_cp == orig_cp` and the shaper applies
+// the OpenType `rtlm` feature to this character.
+#[derive(Copy)]
+pub struct:MirrorItem = {
+    int64:byte_start;
+    int64:byte_end;
+    uint32:orig_cp;
+    uint32:mirrored_cp;
+    bool:has_cp_mirror;
+};
+
+// Streaming cursor for UAX #9 L4 glyph mirroring across one BidiRun.
+#[derive(Copy)]
+pub struct:MirrorIter = {
+    int64:cursor;
+    int64:stop;
+    bool:active;
+};
+
+// Initializes an L4 mirror iterator over `run` within a UTF-8 buffer of length `utf8_len`.
+// Only odd-level (`RunDir.Rtl`) runs can mirror characters under UAX #9 L4; even-level
+// (`RunDir.Ltr`) and invalid/empty runs produce an inactive iterator.
+pub func:mirror_iter_init = MirrorIter(BidiRun:run, int64:utf8_len) pure never fails {
+    if ((run.dir != RunDir.Rtl) || ((run.level & 1u8) == 0u8)
+        || (run.byte_start < 0i64) || (run.byte_start >= run.byte_end)
+        || (run.byte_end > utf8_len)) {
+        pass MirrorIter{ cursor: 0i64, stop: 0i64, active: false };
+    }
+    pass MirrorIter{ cursor: run.byte_start, stop: run.byte_end, active: true };
+};
+
+// Advances `it` to the next UAX #9 L4 mirrored character (`Bidi_Mirrored=Yes`) in `utf8`,
+// writing its byte range and BidiMirroring.txt substitute into `out`.
+pub func:mirror_iter_next = bool(
+    MirrorIter->:it, fixed uint8[]:utf8, MirrorItem->:out
+) never fails {
+    if (!it.active) { pass false; }
+    int64:pos = it.cursor;
+    int64:stop = it.stop;
+    if ((pos < 0i64) || (stop > utf8.len) || (pos >= stop)) {
+        it.active = false;
+        pass false;
+    }
+
+    while (pos < stop) decreases (stop - pos) {
+        Utf8Step:st = raw utf8_decode_next(utf8[pos...stop], 0i64);
+        int64:step = is (st.len > 0u8) : (st.len => int64) : 1i64;
+        int64:nxt = pos +% step;
+        if (nxt > stop) { nxt = stop; }
+        if (((raw lookup_bidi_props(st.cp)) & PROP_MIRRORED) != 0u8) {
+            uint32:mcp = raw lookup_mirror_cp(st.cp);
+            <-out = MirrorItem{
+                byte_start: pos,
+                byte_end: nxt,
+                orig_cp: st.cp,
+                mirrored_cp: mcp,
+                has_cp_mirror: mcp != st.cp
+            };
+            it.cursor = nxt;
+            pass true;
+        }
+        pos = nxt;
+    }
+    it.cursor = stop;
+    it.active = false;
+    pass false;
+};
+
+func:line_run_mirrors_body = int64(
+    BidiRun:run, fixed uint8[]:utf8, int64:from_byte, MirrorItem[]:out
+) never fails {
+    if ((run.dir != RunDir.Rtl) || ((run.flags & RUN_HAS_MIRRORED) == 0u8) || (out.len <= 0i64)) {
+        pass 0i64;
+    }
+    BidiRun:sub = BidiRun{
+        byte_start: from_byte,
+        byte_end: run.byte_end,
+        level: run.level,
+        dir: run.dir,
+        flags: run.flags
+    };
+    MirrorIter:it = raw mirror_iter_init(sub, utf8.len);
+    int64:written = 0i64;
+    while (written < out.len) decreases (out.len - written) {
+        MirrorItem:item = MirrorItem{
+            byte_start: 0i64,
+            byte_end: 0i64,
+            orig_cp: 0u32,
+            mirrored_cp: 0u32,
+            has_cp_mirror: false
+        };
+        if (!(raw mirror_iter_next(@it, utf8, @item))) { break; }
+        out[written] = item;
+        written = written +% 1i64;
+    }
+    pass written;
+};
+
+// Paginated UAX #9 L4 mirror emitter for visual run `run_idx` of line `id`. Fast-skips
+// even-level runs and RTL runs lacking `RUN_HAS_MIRRORED` in O(1). Writes up to `out.len`
+// MirrorItems starting at or after `from_byte`; continue with `out[n - 1].byte_end` until
+// fewer than `out.len` items are returned.
+pub func:line_run_mirrors = int64(
+    BidiSession->:s, LineId:id, int64:run_idx, fixed uint8[]:utf8, int64:from_byte,
+    MirrorItem[]:out
+) {
+    relay line_check(s, id);
+    if ((run_idx < 0i64) || (run_idx >= s.line.runs)) { fail BidiBadRange; }
+    BidiRun:run = raw line_run_at(s, run_idx);
+    if ((run.byte_end > utf8.len) || (from_byte < run.byte_start) || (from_byte > run.byte_end)) {
+        fail BidiBadRange;
+    }
+    if (from_byte < run.byte_end) {
+        if (!(raw para_boundary(s, s.line.para, from_byte))) { fail BidiBadRange; }
+    }
+    pass (raw line_run_mirrors_body(run, utf8, from_byte, out));
 };

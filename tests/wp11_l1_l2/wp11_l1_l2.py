@@ -342,17 +342,35 @@ def accesses(body: str, lines: dict[str, int]) -> tuple[str, dict[int, int]]:
     return hashlib.sha256("\n".join(plain).encode()).hexdigest(), found
 
 
+WP11_FUNCS = {
+    "npk.reorder_l1_l4.is_l1_reset_class",
+    "npk.reorder_l1_l4.count_line_chars",
+    "npk.reorder_l1_l4.reverse_run_span",
+    "npk.reorder_l1_l4.l2_reverse_segment",
+    "npk.reorder_l1_l4.apply_l1_segment",
+    "npk.reorder_l1_l4.reorder_line_body",
+    "npk.reorder_l1_l4.reorder_line",
+    "npk.reorder_l1_l4.line_run_count",
+    "npk.reorder_l1_l4.line_run_at",
+    "npk.reorder_l1_l4.line_post_l1_levels_body",
+    "npk.reorder_l1_l4.line_post_l1_levels",
+    "npk.reorder_l1_l4.line_visual_char_order_body",
+    "npk.reorder_l1_l4.line_visual_char_order",
+}
+
+
 def check_ir_and_reachability(ll_path: Path, keep: Path) -> tuple[int, int]:
     ir = ll_path.read_text()
     funcs = {m[1] or m[2]: m[3] for m in FUNCTION.finditer(ir)}
-    r_funcs = {k: v for k, v in funcs.items() if k.startswith("npk.reorder_l1_l4.")}
-    assert len(r_funcs) == 13, f"unexpected reorder_l1_l4 functions: {sorted(r_funcs)}"
-    for name, body in r_funcs.items():
+    all_r_funcs = {k: v for k, v in funcs.items() if k.startswith("npk.reorder_l1_l4.")}
+    assert WP11_FUNCS.issubset(all_r_funcs), f"missing WP-11 functions: {sorted(WP11_FUNCS - set(all_r_funcs))}"
+    r_funcs = {k: all_r_funcs[k] for k in WP11_FUNCS}
+    for name, body in all_r_funcs.items():
         for line in body.split("\n"):
             assert not FLOAT.search(line), f"floating point in {name}: {line.strip()}"
             assert not re.search(r"\b(?:call|invoke)\b[^@(]*%[\w.]+\(", line), f"indirect call in {name}: {line.strip()}"
     graph = {n: {a or b for a, b in NAME.findall(body)} & funcs.keys() for n, body in funcs.items()}
-    for name in r_funcs:
+    for name in all_r_funcs:
         seen_fn, todo = set(), list(graph[name])
         while todo:
             cur = todo.pop()

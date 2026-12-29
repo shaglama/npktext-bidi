@@ -1,0 +1,208 @@
+// WP-04 (AT-BIDI-05): exhaustive verification of PORT-BIDI-03 (tables_u18 + ucd_lookup)
+// across all 1,114,112 Unicode 18.0.0 code points (0x0000..0x10FFFF) plus out-of-range inputs.
+mod:wp04_ucd;
+
+use "../../src/ucd/ucd_lookup.npk".*;
+
+fixed uint32:NUM_CP = 1114112u32;
+
+// NIKOS forgets the code point while runtime keeps `cp`: no square leaves 3 mod 7.
+func:veil_cp = uint32(uint32:cp) never fails {
+    uint32:v = cp;
+    int64:i = 0i64;
+    while (i < 10i64) decreases (10i64 - i) {
+        if ((i * i) % 7i64 == 3i64) { v = (i * 200000i64) =>! uint32; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+// Covers every function and every memory access in ucd_lookup.npk with unknown code points
+// spanning 0..0x10FFFF and above MAX_CODEPOINT.
+pub func:nikos_proof_harness = int32() never fails {
+    uint32:open_b = raw veil_cp(40u32);          // '(' Open, Mirrored
+    uint32:close_b = raw veil_cp(9002u32);       // U+232A Close, Mirrored, canonical -> U+3008
+    uint32:plain = raw veil_cp(65u32);           // 'A' L, not mirrored
+    uint32:over = raw veil_cp(1114112u32);       // > U+10FFFF
+
+    uint8:p1 = raw lookup_bidi_props(open_b);
+    uint8:p2 = raw lookup_bidi_props(close_b);
+    uint8:p3 = raw lookup_bidi_props(plain);
+    uint8:p4 = raw lookup_bidi_props(over);
+    if ((p1 != (13u8 | PROP_OPEN | PROP_MIRRORED)) || (p2 != (13u8 | PROP_CLOSE | PROP_MIRRORED))) { pass 1i32; }
+    if ((p3 != 0u8) || (p4 != 0u8)) { pass 2i32; }
+
+    if (((raw lookup_bidi_class(open_b)) != BidiClass.ON) || ((raw lookup_bidi_class(plain)) != BidiClass.L)) { pass 3i32; }
+    if ((raw lookup_bidi_class(over)) != BidiClass.L) { pass 4i32; }
+
+    if (((raw lookup_mirror_cp(open_b)) != 41u32) || ((raw lookup_mirror_cp(close_b)) != 9001u32)) { pass 5i32; }
+    if (((raw lookup_mirror_cp(plain)) != 65u32) || ((raw lookup_mirror_cp(over)) != 1114112u32)) { pass 6i32; }
+
+    if (((raw lookup_canonical_bracket_open(open_b)) != 40u32) || ((raw lookup_canonical_bracket_open(close_b)) != 12296u32)) { pass 7i32; }
+    if (((raw lookup_canonical_bracket_open(plain)) != 0u32) || ((raw lookup_canonical_bracket_open(over)) != 0u32)) { pass 8i32; }
+    pass 0i32;
+};
+
+func:test_known_cases = int32() never fails {
+    // @missing unassigned RTL / AL / ET defaults in Unicode 18.0.0
+    if ((raw lookup_bidi_class(1424u32)) != BidiClass.R) { pass 10i32; }         // U+0590 unassigned Hebrew R
+    if ((raw lookup_bidi_class(1565u32)) != BidiClass.AL) { pass 11i32; }        // U+061D Arabic AL
+    if ((raw lookup_bidi_class(2047u32)) != BidiClass.R) { pass 12i32; }         // U+07FF unassigned NKo R
+    if ((raw lookup_bidi_class(2159u32)) != BidiClass.AL) { pass 13i32; }        // U+086F unassigned Syriac AL
+    if ((raw lookup_bidi_class(8385u32)) != BidiClass.ET) { pass 14i32; }        // U+20C1 unassigned currency ET
+    if ((raw lookup_bidi_class(8399u32)) != BidiClass.ET) { pass 15i32; }        // U+20CF unassigned currency ET
+    if ((raw lookup_bidi_class(64285u32)) != BidiClass.R) { pass 16i32; }        // U+FB1D Hebrew R
+    if ((raw lookup_bidi_class(64336u32)) != BidiClass.AL) { pass 17i32; }       // U+FB50 Arabic AL
+    if ((raw lookup_bidi_class(65136u32)) != BidiClass.AL) { pass 18i32; }       // U+FE70 Arabic AL
+    if ((raw lookup_bidi_class(67584u32)) != BidiClass.R) { pass 19i32; }        // U+10800 Cypriot R
+    if ((raw lookup_bidi_class(68864u32)) != BidiClass.AL) { pass 20i32; }       // U+10D00 Hanifi Rohingya AL
+    if ((raw lookup_bidi_class(124928u32)) != BidiClass.R) { pass 21i32; }       // U+1E800 Mende Kikakui R
+    if ((raw lookup_bidi_class(126464u32)) != BidiClass.AL) { pass 22i32; }      // U+1EE00 Arabic Math AL
+
+    // Surrogates U+D800..U+DFFF default to L, not mirrored, not brackets
+    uint32:s = 55296u32;
+    while (s <= 57343u32) decreases (57344u32 - s) {
+        if ((raw lookup_bidi_props(s)) != 0u8) { pass 23i32; }
+        s = s + 1u32;
+    }
+
+    // Canonical bracket equivalence: U+2329, U+232A, U+3008, U+3009
+    if ((raw lookup_canonical_bracket_open(9001u32)) != 12296u32) { pass 24i32; }
+    if ((raw lookup_canonical_bracket_open(9002u32)) != 12296u32) { pass 25i32; }
+    if ((raw lookup_canonical_bracket_open(12296u32)) != 12296u32) { pass 26i32; }
+    if ((raw lookup_canonical_bracket_open(12297u32)) != 12296u32) { pass 27i32; }
+    if (((raw lookup_mirror_cp(9001u32)) != 9002u32) || ((raw lookup_mirror_cp(9002u32)) != 9001u32)) { pass 28i32; }
+    if (((raw lookup_mirror_cp(12296u32)) != 12297u32) || ((raw lookup_mirror_cp(12297u32)) != 12296u32)) { pass 29i32; }
+
+    // Tick brackets U+298D..U+2990 pair by mirror glyph (298D <-> 2990, 298F <-> 298E)
+    if (((raw lookup_mirror_cp(10637u32)) != 10640u32) || ((raw lookup_canonical_bracket_open(10640u32)) != 10637u32)) { pass 30i32; }
+    if (((raw lookup_mirror_cp(10639u32)) != 10638u32) || ((raw lookup_canonical_bracket_open(10638u32)) != 10639u32)) { pass 31i32; }
+
+    // Legacy ornate parentheses U+FD3E / U+FD3F are ON, NOT mirrored, NOT brackets
+    if (((raw lookup_bidi_props(64830u32)) != 13u8) || ((raw lookup_bidi_props(64831u32)) != 13u8)) { pass 32i32; }
+    if (((raw lookup_canonical_bracket_open(64830u32)) != 0u32) || ((raw lookup_mirror_cp(64830u32)) != 64830u32)) { pass 33i32; }
+
+    // Mirrored character with no BidiMirroring.txt glyph: U+2140 DOUBLE-STRUCK N-ARY SUMMATION
+    if (((raw lookup_bidi_props(8512u32)) & PROP_MIRRORED) == 0u8) { pass 34i32; }
+    if ((raw lookup_mirror_cp(8512u32)) != 8512u32) { pass 35i32; }
+
+    // Last Unicode code point U+10FFFF is a noncharacter (BidiClass.BN), distinguishing it from > MAX_CODEPOINT (L).
+    if ((raw lookup_bidi_class(1114111u32)) != BidiClass.BN) { pass 35i32; }
+
+    // Out-of-range code points (> U+10FFFF)
+    uint32[4]:bad_cps = [1114112u32, 1114113u32, 2147483647u32, 4294967295u32];
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        uint32:bc = bad_cps[k];
+        if (((raw lookup_bidi_props(bc)) != 0u8) || ((raw lookup_bidi_class(bc)) != BidiClass.L)) { pass 36i32; }
+        if (((raw lookup_mirror_cp(bc)) != bc) || ((raw lookup_canonical_bracket_open(bc)) != 0u32)) { pass 37i32; }
+        k = k + 1i64;
+    }
+
+    // Internal consistency sweep across all 1,114,112 code points
+    int64:mirrored_y = 0i64;
+    int64:mirror_pairs = 0i64;
+    int64:brackets = 0i64;
+    uint32:cp = 0u32;
+    while (cp < NUM_CP) decreases (NUM_CP - cp) {
+        uint8:p = raw lookup_bidi_props(cp);
+        uint8:c = p & PROP_CLASS;
+        if (c > 22u8) { pass 38i32; }
+        if (((raw lookup_bidi_class(cp)) =>! int32) != (c => int32)) { pass 39i32; }
+        bool:is_open = (p & PROP_OPEN) != 0u8;
+        bool:is_close = (p & PROP_CLOSE) != 0u8;
+        bool:is_mir = (p & PROP_MIRRORED) != 0u8;
+        if (is_open && is_close) { pass 40i32; }
+        uint32:m = raw lookup_mirror_cp(cp);
+        uint32:bo = raw lookup_canonical_bracket_open(cp);
+        if (is_mir) {
+            mirrored_y = mirrored_y + 1i64;
+            if (m != cp) { mirror_pairs = mirror_pairs + 1i64; }
+        } else {
+            if (m != cp) { pass 41i32; }
+        }
+        if (is_open || is_close) {
+            brackets = brackets + 1i64;
+            if ((!is_mir) || (c != 13u8) || (m == cp) || (bo == 0u32)) { pass 42i32; }
+        } else {
+            if (bo != 0u32) { pass 43i32; }
+        }
+        cp = cp + 1u32;
+    }
+    if ((mirrored_y != 570i64) || (mirror_pairs != 438i64) || (brackets != 130i64)) { pass 44i32; }
+    pass 0i32;
+};
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    fixed uint8[]:raw_bytes = string_bytes(rd.value);
+    buffer:b = buffer_new(raw_bytes.len);
+    int64:i = 0i64;
+    while (i < raw_bytes.len) decreases (raw_bytes.len - i) {
+        b[i] = raw_bytes[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:get_u32_le = uint32(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => uint32)
+       | ((src[at + 1i64] => uint32) << 8u32)
+       | ((src[at + 2i64] => uint32) << 16u32)
+       | ((src[at + 3i64] => uint32) << 24u32);
+};
+
+// Exhaustive AT-BIDI-05 sweep against raw Unicode 18.0.0 oracle binaries across 0x0000..0x10FFFF.
+func:verify_oracle = int32(cstring:props_path, cstring:mirrors_path, cstring:canon_path) never fails {
+    buffer:props = raw load_file(props_path);
+    buffer:mirrors = raw load_file(mirrors_path);
+    buffer:canon = raw load_file(canon_path);
+    if ((props.len != 1114112i64) || (mirrors.len != 4456448i64) || (canon.len != 4456448i64)) { pass 50i32; }
+    fixed uint8[]:pv = props[0i64...1114112i64];
+    fixed uint8[]:mv = mirrors[0i64...4456448i64];
+    fixed uint8[]:cv = canon[0i64...4456448i64];
+    int64:cp = 0i64;
+    while (cp < 1114112i64) decreases (1114112i64 - cp) {
+        uint32:u = cp =>! uint32;
+        uint8:p = raw lookup_bidi_props(u);
+        if (p != pv[cp]) { pass 51i32; }
+        if (((raw lookup_bidi_class(u)) =>! int32) != ((p & PROP_CLASS) => int32)) { pass 52i32; }
+        if ((raw lookup_mirror_cp(u)) != (raw get_u32_le(mv, cp * 4i64))) { pass 53i32; }
+        if ((raw lookup_canonical_bracket_open(u)) != (raw get_u32_le(cv, cp * 4i64))) { pass 54i32; }
+        cp = cp + 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw test_known_cases();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len == 4i64) {
+        exit (raw verify_oracle(argv[1i64], argv[2i64], argv[3i64]));
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

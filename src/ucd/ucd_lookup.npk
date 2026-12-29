@@ -1,0 +1,69 @@
+mod:ucd_lookup;
+
+// PORT-BIDI-03: O(1) bounds-proved Unicode 18.0.0 BidiClass, BidiBrackets, and BidiMirroring lookup.
+// Backed by the 18,448-byte static RODATA tables in tables_u18.npk (zero init, zero allocation).
+pub use "../contracts/bidi_types.npk".*;
+use "./tables_u18.npk".*;
+
+fixed uint32:MAX_CODEPOINT = 1114111u32;        // U+10FFFF
+fixed uint32:CANON_LANGLE  = 9001u32;           // U+2329 LEFT-POINTING ANGLE BRACKET
+fixed uint32:CANON_CANGLE  = 12296u32;          // U+3008 LEFT ANGLE BRACKET
+
+// Packed 8-bit Unicode 18.0.0 bidi properties for `cp`:
+//   bits 0..4: BidiClass (0..22, mask PROP_CLASS)
+//   bit  5:    PROP_OPEN  (Bidi_Paired_Bracket_Type=Open)
+//   bit  6:    PROP_CLOSE (Bidi_Paired_Bracket_Type=Close)
+//   bit  7:    PROP_MIRRORED (UnicodeData.txt Bidi_Mirrored=Y)
+// Out-of-range values (> U+10FFFF) safely return 0 (BidiClass.L, no flags).
+pub func:lookup_bidi_props = uint8(uint32:cp) pure never fails {
+    if (cp > MAX_CODEPOINT) { pass 0u8; }
+    int64:c = cp => int64;
+    int64:s1 = STAGE1[c >> 10i64] => int64;
+    int64:s2 = STAGE2[(s1 << 5i64) | ((c >> 5i64) & 31i64)] => int64;
+    pass LEAF[(s2 << 5i64) | (c & 31i64)];
+};
+
+// Convenience accessor returning the BidiClass of `cp` (L for > U+10FFFF).
+pub func:lookup_bidi_class = BidiClass(uint32:cp) pure never fails {
+    uint8:cls = (raw lookup_bidi_props(cp)) & PROP_CLASS;
+    if (cls > 22u8) { pass BidiClass.L; }
+    pass (cls =>! BidiClass);
+};
+
+// Unicode 18.0.0 Bidi_Mirroring_Glyph for `cp`, or `cp` itself when it has no mirror glyph.
+// Fast-rejects non-mirrored characters via PROP_MIRRORED; otherwise binary-searches the 438
+// sorted pairs in at most 9 probes.
+pub func:lookup_mirror_cp = uint32(uint32:cp) pure never fails {
+    if (((raw lookup_bidi_props(cp)) & PROP_MIRRORED) == 0u8) { pass cp; }
+    int64:lo = 0i64;
+    int64:hi = UCD_MIRROR_LEN;
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = lo + ((hi - lo) >> 1i64);
+        uint32:k = MIRROR_KEYS[mid];
+        if (k == cp) { pass MIRROR_VALS[mid]; }
+        if (k < cp) {
+            lo = mid + 1i64;
+        } else {
+            hi = mid;
+        }
+    }
+    pass cp;
+};
+
+// BD16 canonical opening bracket code point for a paired bracket, or 0u32 when `cp` is not
+// a paired bracket. All 130 BidiBrackets.txt entries appear in BidiMirroring.txt with their
+// paired bracket equal to their mirror glyph, and U+2329 <-> U+3008 (closing U+232A <-> U+3009)
+// is the sole canonical equivalence among them in Unicode 18.0.0.
+pub func:lookup_canonical_bracket_open = uint32(uint32:cp) pure never fails {
+    uint8:props = raw lookup_bidi_props(cp);
+    uint32:open_cp = 0u32;
+    if ((props & PROP_OPEN) != 0u8) {
+        open_cp = cp;
+    } else if ((props & PROP_CLOSE) != 0u8) {
+        open_cp = raw lookup_mirror_cp(cp);
+    } else {
+        pass 0u32;
+    }
+    if (open_cp == CANON_LANGLE) { pass CANON_CANGLE; }
+    pass open_cp;
+};

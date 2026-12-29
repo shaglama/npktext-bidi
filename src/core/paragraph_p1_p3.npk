@@ -1,0 +1,159 @@
+mod:paragraph_p1_p3;
+
+// WP-05 (Track B): UAX #9 P1 paragraph splitter, O(N) BD9 isolate pre-linker,
+// P2/P3 paragraph base-level resolver (with HL1 AutoLtr/AutoRtl fallback), and
+// O(1)-jump X5c FSI base-level resolver.
+use "../session/bidi_session.npk".*;
+use "../session/utf8_fastpath.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_AL  = 2u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_RLI = 20u8;
+fixed uint8:CLS_FSI = 21u8;
+fixed uint8:CLS_PDI = 22u8;
+
+fixed int64:MAX_INT32_POS = 2147483647i64;
+
+func:is_isolate_init = bool(uint8:cls) pure never fails {
+    pass ((cls == CLS_LRI) || (cls == CLS_RLI) || (cls == CLS_FSI));
+};
+
+// UAX #9 P1 (PORT-BIDI-07 public entry): returns the byte offset just past the next
+// Bidi_Class=B character starting at `from` (keeping CR LF together as one terminator),
+// or `utf8.len` when none occurs. Fails with BidiBadRange if `from` is outside [0, utf8.len].
+pub func:next_paragraph_break = int64(fixed uint8[]:utf8, int64:from) {
+    int64:n = utf8.len;
+    if ((from < 0i64) || (from > n)) { fail BidiBadRange; }
+    int64:i = from;
+    while (i < n) decreases (n - i) {
+        uint8:b0 = utf8[i];
+        if (b0 < 128u8) {
+            if (b0 <= 30u8) {
+                if (b0 == 13u8) {
+                    if ((n -% i >= 2i64) && (utf8[i +% 1i64] == 10u8)) { pass (i +% 2i64); }
+                    pass (i +% 1i64);
+                }
+                if ((b0 == 10u8) || (b0 >= 28u8)) { pass (i +% 1i64); }
+            }
+            i = i +% 1i64;
+        } else {
+            Utf8Step:st = raw utf8_decode_next(utf8, i);
+            int64:adv = st.len => int64;
+            if (adv <= 0i64) { pass n; }
+            i = i +% adv;
+            if (raw is_para_break_cp(st.cp)) { pass i; }
+        }
+    }
+    pass n;
+};
+
+// Decode a UTF-8 segment in WHATWG replacement mode into `chars`, filling each slot's
+// packed UCD properties (`props`), initial working class (`kind`), level (0), and UTF-8
+// byte length (`len`). Returns the number of decoded characters written (<= chars.len).
+pub func:decode_segment_chars = int64(fixed uint8[]:utf8, CharSlot[]:chars) never fails {
+    int64:n = utf8.len;
+    int64:cap = chars.len;
+    int64:pos = 0i64;
+    int64:count = 0i64;
+    while ((pos < n) && (count < cap)) decreases (n - pos) {
+        Utf8Step:st = raw utf8_decode_next(utf8, pos);
+        int64:adv = st.len => int64;
+        if (adv <= 0i64) { break; }
+        uint8:props = raw lookup_bidi_props(st.cp);
+        chars[count] = CharSlot{ props: props, kind: props & PROP_CLASS, level: 0u8, len: st.len };
+        pos = pos +% adv;
+        count = count +% 1i64;
+    }
+    pass count;
+};
+
+// UAX #9 BD9 O(N) isolate-matching pre-pass over `chars[0..n]`.
+// For every isolate initiator (LRI, RLI, FSI) at index `i`, sets `link[i]` to the index of
+// its matching PDI (or `n` when unmatched). All other positions receive `-1`.
+// Embeddings/overrides do not participate in BD9 matching. `open_stack` is caller-provided
+// scratch of length >= `chars.len` (typically `BidiScratch.order`).
+pub func:link_isolates = NIL(fixed CharSlot[]:chars, int32[]:link, int32[]:open_stack) never fails {
+    int64:n = chars.len;
+    if ((n <= 0i64) || (n > MAX_INT32_POS) || (link.len < n) || (open_stack.len < n)) { pass NIL; }
+    int32:end_i32 = n =>! int32;
+    int64:sp = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:cls = chars[i].props & PROP_CLASS;
+        if (raw is_isolate_init(cls)) {
+            link[i] = end_i32;
+            if (sp < n) {
+                open_stack[sp] = i =>! int32;
+                sp = sp +% 1i64;
+            }
+        } else {
+            link[i] = -1i32;
+            if ((cls == CLS_PDI) && (sp > 0i64)) {
+                sp = sp -% 1i64;
+                int64:open = open_stack[sp] => int64;
+                if ((open >= 0i64) && (open < n)) {
+                    link[open] = i =>! int32;
+                }
+            }
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// Core UAX #9 P2/P3 scan over `[start, stop)` using O(1) isolate-pair jumps via `link[]`.
+// Because every character is examined by at most one scan (that of its innermost enclosing
+// isolate, or the paragraph's own), P2 plus all X5c FSI resolutions run in O(N) total time.
+pub func:first_strong_level = uint8(
+    fixed CharSlot[]:chars, fixed int32[]:link, int64:start, int64:stop, uint8:fallback
+) never fails {
+    int64:n = chars.len;
+    if (link.len < n) { pass fallback; }
+    int64:hi = is (stop > n) : n : stop;
+    int64:j = is (start < 0i64) : 0i64 : start;
+    while (j < hi) decreases (hi - j) {
+        uint8:cls = chars[j].props & PROP_CLASS;
+        if (cls == CLS_L) { pass 0u8; }
+        if ((cls == CLS_R) || (cls == CLS_AL)) { pass 1u8; }
+        if (raw is_isolate_init(cls)) {
+            int64:pdi = link[j] => int64;
+            if (pdi >= hi) { pass fallback; }
+            if (pdi < j) {
+                j = j +% 1i64;
+            } else {
+                j = pdi +% 1i64;
+            }
+        } else {
+            j = j +% 1i64;
+        }
+    }
+    pass fallback;
+};
+
+// UAX #9 P2/P3 paragraph embedding level (with HL1 fallback for AutoLtr / AutoRtl).
+pub func:resolve_paragraph_level = uint8(
+    fixed CharSlot[]:chars, fixed int32[]:link, ParagraphDir:dir
+) never fails {
+    pick (dir) {
+        (ParagraphDir.FixedLtr) { pass 0u8; },
+        (ParagraphDir.FixedRtl) { pass 1u8; },
+        (ParagraphDir.AutoLtr)  { pass (raw first_strong_level(chars, link, 0i64, chars.len, 0u8)); },
+        (ParagraphDir.AutoRtl)  { pass (raw first_strong_level(chars, link, 0i64, chars.len, 1u8)); }
+    }
+};
+
+// UAX #9 X5c FSI direction resolver: returns 1u8 (treat as RLI) or 0u8 (treat as LRI).
+// Always defaults to 0u8 when no strong character occurs inside the isolate.
+pub func:resolve_fsi_level = uint8(
+    fixed CharSlot[]:chars, fixed int32[]:link, int64:fsi_idx
+) never fails {
+    int64:n = chars.len;
+    if ((fsi_idx < 0i64) || (fsi_idx >= n) || (link.len < n)) { pass 0u8; }
+    int64:stop = link[fsi_idx] => int64;
+    if (stop > n) { stop = n; }
+    if (stop <= fsi_idx +% 1i64) { pass 0u8; }
+    pass (raw first_strong_level(chars, link, fsi_idx +% 1i64, stop, 0u8));
+};

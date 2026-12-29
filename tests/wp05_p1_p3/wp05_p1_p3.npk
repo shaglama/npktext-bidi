@@ -1,0 +1,462 @@
+// WP-05 (AT-BIDI-06): P1 paragraph splitter, O(N) isolate pre-linker, P2/P3 & X5c FSI resolver.
+// Arguments:
+//   none                      -> NIKOS harnesses + self-contained unit tests
+//   p1    in_file out_file    -> split UTF-8 slices via P1 and resolve per-segment P2/P3 & FSI levels
+//   fsi   in_file out_file    -> resolve P2/P3 (4 modes) and every FSI level on class-sequence batch
+//   bench <n|b|u> <k>         -> time 9 runs of link_isolates + P2/P3 + all FSI resolutions (prints ns/run)
+mod:wp05_p1_p3;
+
+use "../../src/session/bidi_session.npk".*;
+use "../../src/core/paragraph_p1_p3.npk".*;
+
+fixed int64:ROOM = 64i64;
+fixed uint8:CLS_L   = 0u8;
+fixed uint8:CLS_R   = 1u8;
+fixed uint8:CLS_AL  = 2u8;
+fixed uint8:CLS_ON  = 13u8;
+fixed uint8:CLS_LRE = 14u8;
+fixed uint8:CLS_RLE = 16u8;
+fixed uint8:CLS_PDF = 18u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_RLI = 20u8;
+fixed uint8:CLS_FSI = 21u8;
+fixed uint8:CLS_PDI = 22u8;
+
+// NIKOS forgets the values while runtime keeps them: no square leaves 3 mod 7.
+func:veil_bytes = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((i * i) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_chars = NIL(CharSlot[]:c) never fails {
+    int64:i = 0i64;
+    while (i < c.len) decreases (c.len - i) {
+        if ((i * i) % 7i64 == 3i64) {
+            uint8:k = (i % 23i64) =>! uint8;
+            c[i] = CharSlot{ props: k, kind: k, level: 0u8, len: 1u8 };
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
+    int64:v = n;
+    int64:i = lo;
+    while (i <= hi) decreases (hi - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:veil_dir = ParagraphDir(ParagraphDir:d) never fails {
+    ParagraphDir:v = d;
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        if ((i * i) % 7i64 == 3i64) { v = ParagraphDir.AutoLtr; }
+        if ((i * i) % 7i64 == 5i64) { v = ParagraphDir.AutoRtl; }
+        if ((i * i) % 7i64 == 6i64) { v = ParagraphDir.FixedRtl; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:try_break = int64(fixed uint8[]:utf8, int64:from) never fails {
+    Result<int64>:r = next_paragraph_break(utf8, from);
+    if (r.is_error) {
+        pick (r.err) {
+            (BidiBadRange) { pass -1i64; },
+            (*)            { pass -2i64; }
+        }
+    }
+    pass r.value;
+};
+
+func:filled<T: Copy> = List<T>(int64:n, T:value) never fails {
+    List<T>:l = raw list_init::<T>(n);
+    while (l.count < n) decreases (n - l.count) { drop list_push(@l, value); }
+    pass l;
+};
+
+// --- NIKOS harnesses (cover every function and every memory access in paragraph_p1_p3.npk) ---
+
+pub func:nikos_proof_harness = int32() never fails {
+    buffer:buf = buffer_new(ROOM);
+    buf[0i64] = 65u8;
+    buf[1i64] = 13u8;
+    buf[2i64] = 10u8;
+    buf[3i64] = 215u8;
+    buf[4i64] = 144u8;      // U+05D0 Hebrew Alef
+    drop veil_bytes(buf[0i64...ROOM]);
+    int64:n = raw veil_range(5i64, 0i64, ROOM);
+    int64:from = raw veil_range(0i64, -1i64, ROOM + 1i64);
+    fixed uint8[]:view = buf[0i64...n];
+
+    int64:brk = raw try_break(view, from);
+    if (brk != 3i64) { pass 1i32; }
+
+    List<CharSlot>:slots = raw filled(ROOM, CharSlot{ props: 0u8, kind: 0u8, level: 0u8, len: 0u8 });
+    int64:cnt = raw decode_segment_chars(view, slots[0i64...ROOM]);
+    if (cnt != 4i64) { pass 2i32; }
+    pass 0i32;
+};
+
+pub func:nikos_p2_p3 = int32() never fails {
+    List<CharSlot>:slots = raw filled(ROOM, CharSlot{ props: CLS_ON, kind: CLS_ON, level: 0u8, len: 1u8 });
+    slots[0i64] = CharSlot{ props: CLS_FSI, kind: CLS_FSI, level: 0u8, len: 3u8 };
+    slots[1i64] = CharSlot{ props: CLS_R, kind: CLS_R, level: 0u8, len: 2u8 };
+    slots[2i64] = CharSlot{ props: CLS_PDI, kind: CLS_PDI, level: 0u8, len: 3u8 };
+    slots[3i64] = CharSlot{ props: CLS_L, kind: CLS_L, level: 0u8, len: 1u8 };
+    drop veil_chars(slots[0i64...ROOM]);
+
+    int64:n = raw veil_range(4i64, 0i64, ROOM);
+    int64:fsi_idx = raw veil_range(0i64, -1i64, ROOM + 1i64);
+    ParagraphDir:dir = raw veil_dir(ParagraphDir.AutoLtr);
+
+    List<int32>:link = raw filled(ROOM, 0i32);
+    List<int32>:stk = raw filled(ROOM, 0i32);
+    drop link_isolates(slots[0i64...n], link[0i64...n], stk[0i64...n]);
+
+    uint8:pl = raw resolve_paragraph_level(slots[0i64...n], link[0i64...n], dir);
+    uint8:fl = raw resolve_fsi_level(slots[0i64...n], link[0i64...n], fsi_idx);
+    if ((pl != 0u8) || (fl != 1u8)) { pass 1i32; }
+    pass 0i32;
+};
+
+// --- Self-contained unit tests ---
+
+func:slot_of_cls = CharSlot(uint8:c) pure never fails {
+    pass CharSlot{ props: c, kind: c, level: 0u8, len: 1u8 };
+};
+
+func:test_unit = int32() never fails {
+    // next_paragraph_break error and boundary behavior
+    uint8[8]:crlf = [97u8, 13u8, 10u8, 13u8, 13u8, 10u8, 10u8, 98u8];
+    fixed uint8[]:v = crlf[0i64...8i64];
+    if ((raw try_break(v, -1i64)) != -1i64) { pass 10i32; }
+    if ((raw try_break(v, 9i64)) != -1i64) { pass 11i32; }
+    if ((raw try_break(v, 0i64)) != 3i64) { pass 12i32; }       // "a\r\n"
+    if ((raw try_break(v, 3i64)) != 4i64) { pass 13i32; }       // lone "\r" before "\r\n"
+    if ((raw try_break(v, 4i64)) != 6i64) { pass 14i32; }       // "\r\n"
+    if ((raw try_break(v, 6i64)) != 7i64) { pass 15i32; }       // "\n"
+    if ((raw try_break(v, 7i64)) != 8i64) { pass 16i32; }       // "b"
+    if ((raw try_break(v, 8i64)) != 8i64) { pass 17i32; }       // at end
+
+    // Lone CR at EOF, NEL (C2 85), PS (E2 80 A9), FS..RS (1C..1E)
+    uint8[1]:cr_eof = [13u8];
+    if ((raw try_break(cr_eof[0i64...1i64], 0i64)) != 1i64) { pass 18i32; }
+    uint8[4]:nel = [65u8, 194u8, 133u8, 66u8];
+    if ((raw try_break(nel[0i64...4i64], 0i64)) != 3i64) { pass 19i32; }
+    uint8[5]:ps = [65u8, 226u8, 128u8, 169u8, 66u8];
+    if ((raw try_break(ps[0i64...5i64], 0i64)) != 4i64) { pass 20i32; }
+    uint8[4]:fs_rs = [28u8, 29u8, 30u8, 65u8];
+    if (((raw try_break(fs_rs[0i64...4i64], 0i64)) != 1i64)
+     || ((raw try_break(fs_rs[0i64...4i64], 1i64)) != 2i64)
+     || ((raw try_break(fs_rs[0i64...4i64], 2i64)) != 3i64)) { pass 21i32; }
+
+    // Truncated UTF-8 directly before LF must not swallow LF
+    uint8[4]:bad_lf = [224u8, 160u8, 10u8, 65u8];
+    if ((raw try_break(bad_lf[0i64...4i64], 0i64)) != 3i64) { pass 22i32; }
+
+    // BD9 ignores embeddings (LRE/RLE/PDF); unmatched FSI links to n; FSI defaults to 0 even in AutoRtl
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    Result<NIL>:res = scratch_reserve(@sess, 16i64);
+    if (res.is_error) { pass 23i32; }
+    // Sequence: [0]FSI [1]RLE [2]LRI [3]L [4]PDF [5]PDI [6]AL [7]PDI [8]ON
+    // Isolate 0..7 encloses inner isolate 2..5 (contains L) and then AL at 6 -> FSI@0 = 1 (RLI)!
+    // Top-level has only isolate 0..7 and ON@8 -> AutoLtr=0, AutoRtl=1, FixedLtr=0, FixedRtl=1!
+    uint8[9]:seq = [CLS_FSI, CLS_RLE, CLS_LRI, CLS_L, CLS_PDF, CLS_PDI, CLS_AL, CLS_PDI, CLS_ON];
+    int64:i = 0i64;
+    while (i < 9i64) decreases (9i64 - i) {
+        sess.scratch.chars[i] = raw slot_of_cls(seq[i]);
+        i = i + 1i64;
+    }
+    drop link_isolates(sess.scratch.chars[0i64...9i64], sess.scratch.link[0i64...9i64], sess.scratch.order[0i64...9i64]);
+    if ((sess.scratch.link[0i64] != 7i32) || (sess.scratch.link[2i64] != 5i32) || (sess.scratch.link[1i64] != -1i32)) { pass 24i32; }
+    if ((raw resolve_paragraph_level(sess.scratch.chars[0i64...9i64], sess.scratch.link[0i64...9i64], ParagraphDir.AutoLtr)) != 0u8) { pass 25i32; }
+    if ((raw resolve_paragraph_level(sess.scratch.chars[0i64...9i64], sess.scratch.link[0i64...9i64], ParagraphDir.AutoRtl)) != 1u8) { pass 26i32; }
+    if ((raw resolve_paragraph_level(sess.scratch.chars[0i64...9i64], sess.scratch.link[0i64...9i64], ParagraphDir.FixedLtr)) != 0u8) { pass 27i32; }
+    if ((raw resolve_paragraph_level(sess.scratch.chars[0i64...9i64], sess.scratch.link[0i64...9i64], ParagraphDir.FixedRtl)) != 1u8) { pass 28i32; }
+    if ((raw resolve_fsi_level(sess.scratch.chars[0i64...9i64], sess.scratch.link[0i64...9i64], 0i64)) != 1u8) { pass 29i32; }
+
+    // Unmatched FSI with neutral-only content defaults to 0 even when paragraph is AutoRtl
+    sess.scratch.chars[0i64] = raw slot_of_cls(CLS_FSI);
+    sess.scratch.chars[1i64] = raw slot_of_cls(CLS_ON);
+    drop link_isolates(sess.scratch.chars[0i64...2i64], sess.scratch.link[0i64...2i64], sess.scratch.order[0i64...2i64]);
+    if (sess.scratch.link[0i64] != 2i32) { pass 30i32; }
+    if ((raw resolve_fsi_level(sess.scratch.chars[0i64...2i64], sess.scratch.link[0i64...2i64], 0i64)) != 0u8) { pass 31i32; }
+    if ((raw resolve_paragraph_level(sess.scratch.chars[0i64...2i64], sess.scratch.link[0i64...2i64], ParagraphDir.AutoRtl)) != 1u8) { pass 32i32; }
+
+    // Malformed negative link must not loop or trap
+    sess.scratch.link[0i64] = -5i32;
+    if ((raw first_strong_level(sess.scratch.chars[0i64...2i64], sess.scratch.link[0i64...2i64], 0i64, 2i64, 0u8)) != 0u8) { pass 33i32; }
+    pass 0i32;
+};
+
+// --- Batch & benchmark I/O helpers ---
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    fixed uint8[]:raw_bytes = string_bytes(rd.value);
+    buffer:b = buffer_new(raw_bytes.len);
+    int64:i = 0i64;
+    while (i < raw_bytes.len) decreases (raw_bytes.len - i) {
+        b[i] = raw_bytes[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:get_u32_le = int64(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => int64)
+       | ((src[at + 1i64] => int64) << 8i64)
+       | ((src[at + 2i64] => int64) << 16i64)
+       | ((src[at + 3i64] => int64) << 24i64);
+};
+
+func:put_u32_le = NIL(uint8[]:dst, int64:at, uint32:v) never fails {
+    dst[at] = (v & 255u32) =>! uint8;
+    dst[at + 1i64] = ((v >> 8u32) & 255u32) =>! uint8;
+    dst[at + 2i64] = ((v >> 16u32) & 255u32) =>! uint8;
+    dst[at + 3i64] = ((v >> 24u32) & 255u32) =>! uint8;
+    pass NIL;
+};
+
+func:append_u32 = NIL(List<uint8>->:out, uint32:v) never fails {
+    drop list_push(out, (v & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 8u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 16u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 24u32) & 255u32) =>! uint8);
+    pass NIL;
+};
+
+func:save_list = int32(cstring:path, List<uint8>->:out) never fails {
+    buffer:b = buffer_new(out.count);
+    int64:i = 0i64;
+    while (i < out.count) decreases (out.count - i) {
+        b[i] = (<-out)[i];
+        i = i + 1i64;
+    }
+    fixed uint8[]:v = b[0i64...b.len];
+    Result<NIL>:wr = write_file(path, string_from_bytes(v.ptr, v.len));
+    pass (is (wr.is_error) : 82i32 : 0i32);
+};
+
+// Mode "p1": input = u32 count, count * (u32 len, len utf8 bytes).
+// Output per slice: u32 num_segs, then per seg: u32 end_byte, u8 auto_ltr, u8 auto_rtl, u8 fixed_ltr, u8 fixed_rtl,
+// u32 fsi_count, fsi_count * (u32 char_idx, u8 fsi_lvl).
+func:run_p1_batch = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 40i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw get_u32_le(blob, 0i64);
+    int64:at = 4i64;
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    List<uint8>:out = raw list_init::<uint8>(4096i64);
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:len = raw get_u32_le(blob, at);
+        at = at + 4i64;
+        fixed uint8[]:utf8 = blob[at...(at + len)];
+        at = at + len;
+
+        Result<NIL>:rv = scratch_reserve(@sess, len);
+        if (rv.is_error) { pass 41i32; }
+
+        int64:seg_cnt_pos = out.count;
+        drop append_u32(@out, 0u32);
+        int64:segs = 0i64;
+        int64:pos = 0i64;
+        while (pos < len) decreases (len - pos) {
+            int64:stop = raw try_break(utf8, pos);
+            if ((stop <= pos) || (stop > len)) { pass 42i32; }
+            int64:n = raw decode_segment_chars(utf8[pos...stop], sess.scratch.chars[0i64...sess.scratch.chars.count]);
+            drop link_isolates(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], sess.scratch.order[0i64...n]);
+            drop append_u32(@out, stop =>! uint32);
+            drop list_push(@out, raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.AutoLtr));
+            drop list_push(@out, raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.AutoRtl));
+            drop list_push(@out, raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.FixedLtr));
+            drop list_push(@out, raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.FixedRtl));
+            int64:fsi_cnt_pos = out.count;
+            drop append_u32(@out, 0u32);
+            int64:fsis = 0i64;
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                if ((sess.scratch.chars[k].props & PROP_CLASS) == CLS_FSI) {
+                    drop append_u32(@out, k =>! uint32);
+                    drop list_push(@out, raw resolve_fsi_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], k));
+                    fsis = fsis + 1i64;
+                }
+                k = k + 1i64;
+            }
+            drop put_u32_le(out[0i64...out.count], fsi_cnt_pos, fsis =>! uint32);
+            pos = stop;
+            segs = segs + 1i64;
+        }
+        drop put_u32_le(out[0i64...out.count], seg_cnt_pos, segs =>! uint32);
+        c = c + 1i64;
+    }
+    pass (raw save_list(out_path, @out));
+};
+
+// Mode "fsi": input = u32 count, count * (u32 len, len BidiClass bytes).
+// Output per case: u8 auto_ltr, u8 auto_rtl, u8 fixed_ltr, u8 fixed_rtl, u32 fsi_count, fsi_count * (u32 idx, u8 lvl).
+func:run_fsi_batch = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 50i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw get_u32_le(blob, 0i64);
+    int64:at = 4i64;
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    List<uint8>:out = raw list_init::<uint8>(8192i64);
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:n = raw get_u32_le(blob, at);
+        at = at + 4i64;
+        Result<NIL>:rv = scratch_reserve(@sess, n);
+        if (rv.is_error) { pass 51i32; }
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            sess.scratch.chars[i] = raw slot_of_cls(blob[at + i]);
+            i = i + 1i64;
+        }
+        at = at + n;
+        drop link_isolates(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], sess.scratch.order[0i64...n]);
+        drop list_push(@out, raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.AutoLtr));
+        drop list_push(@out, raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.AutoRtl));
+        drop list_push(@out, raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.FixedLtr));
+        drop list_push(@out, raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.FixedRtl));
+        int64:fsi_cnt_pos = out.count;
+        drop append_u32(@out, 0u32);
+        int64:fsis = 0i64;
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) {
+            if ((sess.scratch.chars[k].props & PROP_CLASS) == CLS_FSI) {
+                drop append_u32(@out, k =>! uint32);
+                drop list_push(@out, raw resolve_fsi_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], k));
+                fsis = fsis + 1i64;
+            }
+            k = k + 1i64;
+        }
+        drop put_u32_le(out[0i64...out.count], fsi_cnt_pos, fsis =>! uint32);
+        c = c + 1i64;
+    }
+    pass (raw save_list(out_path, @out));
+};
+
+func:parse_int = int64(cstring:s) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) {
+        uint8:ch = s.ptr[i];
+        if ((ch < 48u8) || (ch > 57u8)) { pass -1i64; }
+        v = (v * 10i64) + ((ch - 48u8) => int64);
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:write_line = bool(string:s) never fails {
+    string:line = string_concat(s, "\n");
+    fd:out = 1i32 =>! fd;
+    Result<int64>:w = write(out, line.ptr, line.len);
+    pass (!w.is_error);
+};
+
+// Mode "bench": kind ('n'=nested FSI^k PDI^k, 'b'=back-to-back (FSI PDI)^k, 'u'=unmatched FSI^k), count k.
+// Prints 9 measured durations in nanoseconds (after 1 warmup) of link_isolates + P2/P3 + all k FSI resolutions.
+func:run_bench = int32(uint8:kind, int64:k) never fails {
+    if (k <= 0i64) { pass 60i32; }
+    int64:n = is (kind == 117u8) : k : (2i64 * k);
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    Result<NIL>:rv = scratch_reserve(@sess, n);
+    if (rv.is_error) { pass 61i32; }
+
+    int64:i = 0i64;
+    if (kind == 110u8) {                // 'n': FSI x k then PDI x k
+        while (i < k) decreases (k - i) { sess.scratch.chars[i] = raw slot_of_cls(CLS_FSI); i = i + 1i64; }
+        while (i < n) decreases (n - i) { sess.scratch.chars[i] = raw slot_of_cls(CLS_PDI); i = i + 1i64; }
+    } else if (kind == 98u8) {          // 'b': (FSI PDI) x k
+        while (i < k) decreases (k - i) {
+            sess.scratch.chars[2i64 * i] = raw slot_of_cls(CLS_FSI);
+            sess.scratch.chars[(2i64 * i) + 1i64] = raw slot_of_cls(CLS_PDI);
+            i = i + 1i64;
+        }
+    } else {                            // 'u': unmatched FSI x k
+        while (i < k) decreases (k - i) { sess.scratch.chars[i] = raw slot_of_cls(CLS_FSI); i = i + 1i64; }
+    }
+
+    // 1 warmup + 9 timed runs; accumulate checksum so LLVM cannot dead-code-eliminate calls.
+    int64:run = 0i64;
+    int64:checksum = 0i64;
+    while (run < 10i64) decreases (10i64 - run) {
+        int64:t0 = mono_now();
+        drop link_isolates(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], sess.scratch.order[0i64...n]);
+        checksum = checksum + (raw resolve_paragraph_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], ParagraphDir.AutoLtr) => int64);
+        int64:j = 0i64;
+        while (j < n) decreases (n - j) {
+            if ((sess.scratch.chars[j].props & PROP_CLASS) == CLS_FSI) {
+                checksum = checksum + (raw resolve_fsi_level(sess.scratch.chars[0i64...n], sess.scratch.link[0i64...n], j) => int64);
+            }
+            j = j + 1i64;
+        }
+        int64:dt = mono_now() - t0;
+        if (run > 0i64) {
+            if (!(raw write_line(int_to_string(dt)))) { pass 62i32; }
+        }
+        run = run + 1i64;
+    }
+    if (checksum != 0i64) { pass 63i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 4i64) {
+        uint8:m = argv[1i64].ptr[0i64];
+        if (m == 112u8) { exit (raw run_p1_batch(argv[2i64], argv[3i64])); }   // "p1"
+        if (m == 102u8) { exit (raw run_fsi_batch(argv[2i64], argv[3i64])); }  // "fsi"
+        if (m == 98u8) {                                                       // "bench"
+            uint8:kind = argv[2i64].ptr[0i64];
+            int64:k = raw parse_int(argv[3i64]);
+            exit (raw run_bench(kind, k));
+        }
+    }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw nikos_p2_p3();
+    if (rc != 0i32) { exit rc; }
+    exit (raw test_unit());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (BidiParaTooLong)   { exit 1i32; },
+        (BidiNoSlot)        { exit 1i32; },
+        (BidiStaleHandle)   { exit 1i32; },
+        (BidiBadRange)      { exit 1i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

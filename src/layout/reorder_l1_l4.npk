@@ -1,0 +1,494 @@
+mod:reorder_l1_l4;
+
+// WP-11 (Track C, Part 1 of PORT-BIDI-07): Per-wrapped-line UAX #9 rev 52 L1
+// whitespace/isolate reset (bridging X9-removed chars without mutating ParaSlot),
+// L2 run-level visual reversal, multi-segment line ordering, and logical<->visual
+// character maps.
+// WP-12 extends this file with Part 2 (`line_runs` paginated emitter & L4 mirror iterator).
+pub use "../core/implicit_i1_i2.npk".*;
+use "../session/bidi_session.npk".*;
+
+fixed uint8:CLS_B   = 10u8;
+fixed uint8:CLS_S   = 11u8;
+fixed uint8:CLS_WS  = 12u8;
+fixed uint8:CLS_LRE = 14u8;
+fixed uint8:CLS_LRI = 19u8;
+fixed uint8:CLS_PDI = 22u8;
+
+// Packed flags in `s.scratch.strong_l[k]` during and after reorder_line:
+//   bits 0..6: post-L1 level (0..126)
+//   bit 8 (256): level changed by L1 (RUN_L1_RESET)
+//   bit 9 (512): original class is X9-removed
+fixed int32:L1_LEVEL_MASK   = 127i32;
+fixed int32:L1_CHANGED_BIT  = 256i32;
+fixed int32:L1_X9_BIT       = 512i32;
+
+// UAX #9 L1 clauses 3 & 4: WS, LRI, RLI, FSI, PDI.
+func:is_l1_reset_class = bool(uint8:orig) pure never fails {
+    pass ((orig == CLS_WS) || ((orig >= CLS_LRI) && (orig <= CLS_PDI)));
+};
+
+// Count UTF-8 characters (lead bytes) in [lo, hi) of a full (non-PARA_PURE_LTR) paragraph.
+func:count_line_chars = int64(BidiSession->:s, int64:slot, int64:lo, int64:hi) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count)) { pass 0i64; }
+    int64:clen = s.paras[slot].classes.len;
+    if ((lo < 0i64) || (hi > clen) || (hi <= lo)) { pass 0i64; }
+    int64:m = 0i64;
+    int64:p = lo;
+    while (p < hi) decreases (hi - p) {
+        if ((s.paras[slot].classes[p] & BYTE_CONT) == 0u8) { m = m +% 1i64; }
+        p = p +% 1i64;
+    }
+    int64:span = hi -% lo;
+    if (m > span) { m = span; }
+    pass m;
+};
+
+// Reverses run records [r_lo, r_hi) stored across scratch.{chars, link, order, strong_r}.
+func:reverse_run_span = NIL(BidiSession->:s, int64:r_lo, int64:r_hi) never fails {
+    if ((r_lo < 0i64) || (r_hi <= r_lo + 1i64)
+        || (r_hi > s.scratch.chars.count) || (r_hi > s.scratch.link.count)
+        || (r_hi > s.scratch.order.count) || (r_hi > s.scratch.strong_r.count)) {
+        pass NIL;
+    }
+    int64:a = r_lo;
+    int64:b = r_hi -% 1i64;
+    while (a < b) decreases (b - a) {
+        CharSlot:tc = s.scratch.chars[a];
+        s.scratch.chars[a] = s.scratch.chars[b];
+        s.scratch.chars[b] = tc;
+
+        int32:tl = s.scratch.link[a];
+        s.scratch.link[a] = s.scratch.link[b];
+        s.scratch.link[b] = tl;
+
+        int32:to = s.scratch.order[a];
+        s.scratch.order[a] = s.scratch.order[b];
+        s.scratch.order[b] = to;
+
+        int32:tr = s.scratch.strong_r[a];
+        s.scratch.strong_r[a] = s.scratch.strong_r[b];
+        s.scratch.strong_r[b] = tr;
+
+        a = a +% 1i64;
+        b = b -% 1i64;
+    }
+    pass NIL;
+};
+
+// UAX #9 L2 run-level reversal over [r_lo, r_hi) from max_lvl down to min_odd.
+func:l2_reverse_segment = NIL(BidiSession->:s, int64:r_lo, int64:r_hi) never fails {
+    if ((r_lo < 0i64) || (r_hi <= r_lo) || (r_hi > s.scratch.chars.count)) { pass NIL; }
+    uint8:max_lvl = 0u8;
+    uint8:min_odd = 255u8;
+    int64:r = r_lo;
+    while (r < r_hi) decreases (r_hi - r) {
+        uint8:lv = s.scratch.chars[r].level;
+        if (lv > max_lvl) { max_lvl = lv; }
+        if (((lv & 1u8) != 0u8) && (lv < min_odd)) { min_odd = lv; }
+        r = r +% 1i64;
+    }
+    if (min_odd > max_lvl) { pass NIL; }
+
+    int64:target = max_lvl => int64;
+    int64:stop_t = min_odd => int64;
+    while (target >= stop_t) decreases (target - stop_t) {
+        int64:i = r_lo;
+        while (i < r_hi) decreases (r_hi - i) {
+            if ((s.scratch.chars[i].level => int64) >= target) {
+                int64:stop = i +% 1i64;
+                while (stop < r_hi) decreases (r_hi - stop) {
+                    if ((s.scratch.chars[stop].level => int64) < target) { break; }
+                    stop = stop +% 1i64;
+                }
+                drop reverse_run_span(s, i, stop);
+                i = stop;
+            } else {
+                i = i +% 1i64;
+            }
+        }
+        target = target -% 1i64;
+    }
+    pass NIL;
+};
+
+// UAX #9 L1 clauses 1..4 + sec 5.2 X9 level propagation inside segment slice [k_lo, k_hi).
+// Reads immutable `s.paras[slot].{levels, classes}` and writes post-L1 state into
+// `s.scratch.strong_l[k_lo..k_hi]`.
+func:apply_l1_segment = NIL(
+    BidiSession->:s, int64:slot, int64:k_lo, int64:k_hi, uint8:seg_para_lvl
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count) || (k_lo < 0i64) || (k_hi <= k_lo)
+        || (k_hi > s.scratch.pair.count) || (k_hi > s.scratch.strong_l.count)) {
+        pass NIL;
+    }
+    int64:llen = s.paras[slot].levels.len;
+    int64:clen = s.paras[slot].classes.len;
+    int32:pl_i32 = seg_para_lvl => int32;
+
+    // 0. Initialize strong_l[k] from ParaSlot pre-L1 levels + X9 flag.
+    int64:k = k_lo;
+    while (k < k_hi) decreases (k_hi - k) {
+        int64:boff = s.scratch.pair[k] => int64;
+        if ((boff >= 0i64) && (boff < llen) && (boff < clen)) {
+            uint8:orig = s.paras[slot].classes[boff] & BYTE_CLASS;
+            uint8:pre = s.paras[slot].levels[boff] & BYTE_LEVEL;
+            int32:x9b = is (raw is_x9_removed_class(orig)) : L1_X9_BIT : 0i32;
+            s.scratch.strong_l[k] = (pre => int32) | x9b;
+        }
+        k = k +% 1i64;
+    }
+
+    // 1. Clauses 1..3: reset S, B, and immediately preceding WS/isolate runs (bridging X9).
+    k = k_lo;
+    while (k < k_hi) decreases (k_hi - k) {
+        int64:boff = s.scratch.pair[k] => int64;
+        if ((boff >= 0i64) && (boff < llen) && (boff < clen)) {
+            uint8:orig = s.paras[slot].classes[boff] & BYTE_CLASS;
+            if ((orig == CLS_S) || (orig == CLS_B)) {
+                uint8:pre = s.paras[slot].levels[boff] & BYTE_LEVEL;
+                int32:chg = is (pre != seg_para_lvl) : L1_CHANGED_BIT : 0i32;
+                s.scratch.strong_l[k] = pl_i32 | chg;
+
+                int64:j = k -% 1i64;
+                while (j >= k_lo) decreases (j - k_lo + 1i64) {
+                    int64:joff = s.scratch.pair[j] => int64;
+                    if ((joff < 0i64) || (joff >= llen) || (joff >= clen)) { break; }
+                    uint8:oj = s.paras[slot].classes[joff] & BYTE_CLASS;
+                    if (raw is_l1_reset_class(oj)) {
+                        uint8:jpre = s.paras[slot].levels[joff] & BYTE_LEVEL;
+                        int32:jchg = is (jpre != seg_para_lvl) : L1_CHANGED_BIT : 0i32;
+                        s.scratch.strong_l[j] = pl_i32 | jchg;
+                    } else if (!(raw is_x9_removed_class(oj))) {
+                        break;
+                    }
+                    j = j -% 1i64;
+                }
+            }
+        }
+        k = k +% 1i64;
+    }
+
+    // 2. Clause 4: reset trailing WS/isolate run at the end of the wrapped line segment.
+    int64:j = k_hi -% 1i64;
+    while (j >= k_lo) decreases (j - k_lo + 1i64) {
+        int64:joff = s.scratch.pair[j] => int64;
+        if ((joff < 0i64) || (joff >= llen) || (joff >= clen)) { break; }
+        uint8:oj = s.paras[slot].classes[joff] & BYTE_CLASS;
+        if (raw is_l1_reset_class(oj)) {
+            uint8:jpre = s.paras[slot].levels[joff] & BYTE_LEVEL;
+            int32:jchg = is (jpre != seg_para_lvl) : L1_CHANGED_BIT : 0i32;
+            s.scratch.strong_l[j] = pl_i32 | jchg;
+        } else if (!(raw is_x9_removed_class(oj))) {
+            break;
+        }
+        j = j -% 1i64;
+    }
+
+    // 3. UAX #9 sec 5.2: each X9-removed character takes the post-L1 level of the character
+    //    before it on this line segment, or seg_para_lvl at the start of the segment.
+    uint8:prev_post = seg_para_lvl;
+    k = k_lo;
+    while (k < k_hi) decreases (k_hi - k) {
+        int32:st = s.scratch.strong_l[k];
+        if ((st & L1_X9_BIT) != 0i32) {
+            int64:boff = s.scratch.pair[k] => int64;
+            uint8:pre = seg_para_lvl;
+            if ((boff >= 0i64) && (boff < llen)) { pre = s.paras[slot].levels[boff] & BYTE_LEVEL; }
+            int32:chg = is (prev_post != pre) : L1_CHANGED_BIT : 0i32;
+            s.scratch.strong_l[k] = (prev_post => int32) | chg | L1_X9_BIT;
+        } else {
+            prev_post = (st & L1_LEVEL_MASK) =>! uint8;
+        }
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// Populates scratch run arrays for a non-empty, non-PARA_PURE_LTR line [lo, hi) with `m` chars.
+// Returns total visual run count (stored into `s.line.runs`).
+func:reorder_line_body = int64(
+    BidiSession->:s, int64:slot, int64:lo, int64:hi, int64:m
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count) || (m <= 0i64) || (hi <= lo)) { pass 0i64; }
+    int64:llen = s.paras[slot].levels.len;
+    int64:clen = s.paras[slot].classes.len;
+    if ((lo < 0i64) || (hi > llen) || (hi > clen)
+        || (m >= s.scratch.chars.count) || (m >= s.scratch.link.count)
+        || (m >= s.scratch.order.count) || (m >= s.scratch.pair.count)
+        || (m >= s.scratch.strong_l.count) || (m >= s.scratch.strong_r.count)) {
+        pass 0i64;
+    }
+
+    // 1. Record lead-byte offset of every character k in [0..m), plus sentinel pair[m] = hi.
+    int64:k = 0i64;
+    int64:p = lo;
+    while ((p < hi) && (k < m)) decreases (hi - p) {
+        if ((s.paras[slot].classes[p] & BYTE_CONT) == 0u8) {
+            s.scratch.pair[k] = p =>! int32;
+            k = k +% 1i64;
+        }
+        p = p +% 1i64;
+    }
+    s.scratch.pair[k] = hi =>! int32;
+    int64:mc = k;
+    if (mc <= 0i64) { pass 0i64; }
+
+    // 2. Process each segment slice [seg_lo, seg_hi) independently: L1 -> coalesce runs -> L2.
+    bool:reverse_segs = ((s.paras[slot].flags & PARA_CODE_MODE) == 0u32)
+        && ((s.paras[slot].classes[lo] & BYTE_SEG_RTL) != 0u8);
+    int64:total_runs = 0i64;
+    int64:num_segs = 0i64;
+    int64:seg_lo = 0i64;
+
+    while (seg_lo < mc) decreases (mc - seg_lo) {
+        int64:seg_hi = seg_lo +% 1i64;
+        while (seg_hi < mc) decreases (mc - seg_hi) {
+            int64:boff = s.scratch.pair[seg_hi] => int64;
+            if ((boff >= 0i64) && (boff < clen) && ((s.paras[slot].classes[boff] & BYTE_SEG_START) != 0u8)) {
+                break;
+            }
+            seg_hi = seg_hi +% 1i64;
+        }
+
+        int64:seg_boff = s.scratch.pair[seg_lo] => int64;
+        uint8:seg_para_lvl = 0u8;
+        if ((seg_boff >= 0i64) && (seg_boff < clen) && ((s.paras[slot].classes[seg_boff] & BYTE_SEG_RTL) != 0u8)) {
+            seg_para_lvl = 1u8;
+        }
+
+        drop apply_l1_segment(s, slot, seg_lo, seg_hi, seg_para_lvl);
+
+        // Coalesce runs within this segment: break whenever post-L1 level, pre-L1 level
+        // (so no line run ever crosses a paragraph level run), or L1-changed flag differs.
+        int64:seg_r_lo = total_runs;
+        int64:ck = seg_lo;
+        while ((ck < seg_hi) && (total_runs < mc)) decreases (seg_hi - ck) {
+            int64:run_c_lo = ck;
+            int64:run_b_lo = s.scratch.pair[ck] => int64;
+            int32:st0 = s.scratch.strong_l[ck];
+            uint8:run_lvl = (st0 & L1_LEVEL_MASK) =>! uint8;
+            bool:run_chg = (st0 & L1_CHANGED_BIT) != 0i32;
+            uint8:run_pre = 0u8;
+            if ((run_b_lo >= 0i64) && (run_b_lo < llen)) {
+                run_pre = s.paras[slot].levels[run_b_lo] & BYTE_LEVEL;
+            }
+            bool:is_odd = (run_lvl & 1u8) != 0u8;
+            uint8:rflags = is (run_chg) : RUN_L1_RESET : 0u8;
+
+            while (ck < seg_hi) decreases (seg_hi - ck) {
+                int64:cb_off = s.scratch.pair[ck] => int64;
+                int32:st = s.scratch.strong_l[ck];
+                uint8:post_lv = (st & L1_LEVEL_MASK) =>! uint8;
+                uint8:pre_lv = run_pre;
+                uint8:lb = 0u8;
+                uint8:cb = 0u8;
+                if ((cb_off >= 0i64) && (cb_off < llen) && (cb_off < clen)) {
+                    lb = s.paras[slot].levels[cb_off];
+                    cb = s.paras[slot].classes[cb_off];
+                    pre_lv = lb & BYTE_LEVEL;
+                }
+                if ((ck > run_c_lo) && ((post_lv != run_lvl) || (pre_lv != run_pre))) {
+                    break;
+                }
+                if (is_odd && ((lb & BYTE_MIRRORED) != 0u8)) {
+                    rflags = rflags | RUN_HAS_MIRRORED;
+                }
+                uint8:orig = cb & BYTE_CLASS;
+                if ((orig >= CLS_LRE) && (orig <= CLS_PDI)) {
+                    rflags = rflags | RUN_HAS_CONTROLS;
+                }
+                ck = ck +% 1i64;
+            }
+
+            int32:run_b_hi = s.scratch.pair[ck];
+            s.scratch.chars[total_runs] = CharSlot{ props: rflags, kind: 0u8, level: run_lvl, len: 0u8 };
+            s.scratch.link[total_runs] = run_b_lo =>! int32;
+            s.scratch.order[total_runs] = run_b_hi;
+            s.scratch.strong_r[total_runs] = run_c_lo =>! int32;
+            total_runs = total_runs +% 1i64;
+        }
+
+        drop l2_reverse_segment(s, seg_r_lo, total_runs);
+        if (reverse_segs) {
+            // Prepare for whole-line block reversal when placing segments right-to-left.
+            drop reverse_run_span(s, seg_r_lo, total_runs);
+        }
+        num_segs = num_segs +% 1i64;
+        seg_lo = seg_hi;
+    }
+
+    if (reverse_segs) {
+        // Completes in-place block reversal: for 1 segment this restores L2 order cleanly,
+        // and for >1 segments places [seg_{S-1}, ..., seg_0] preserving each segment's L2 order!
+        drop reverse_run_span(s, 0i64, total_runs);
+    }
+    pass total_runs;
+};
+
+// PORT-BIDI-07 public entry: computes L1 + L2 visual runs for wrapped line [line_byte_lo, line_byte_hi)
+// without mutating the paragraph's stored levels or classes. Pure-LTR paragraphs keep O(1) memory.
+pub func:reorder_line = LineId(
+    BidiSession->:s, ParaId:para, int64:line_byte_lo, int64:line_byte_hi
+) {
+    int64:slot = relay para_index(s, para);
+    if ((line_byte_lo > line_byte_hi)
+        || (!(raw para_boundary(s, slot, line_byte_lo)))
+        || (!(raw para_boundary(s, slot, line_byte_hi)))) {
+        fail BidiBadRange;
+    }
+
+    if ((s.paras[slot].flags & PARA_PURE_LTR) != 0u32) {
+        LineId:lid = relay line_open(s, para, line_byte_lo, line_byte_hi);
+        s.line.runs = is (line_byte_lo < line_byte_hi) : 1i64 : 0i64;
+        pass lid;
+    }
+
+    int64:m = raw count_line_chars(s, slot, line_byte_lo, line_byte_hi);
+    if (m > line_byte_hi) { m = line_byte_hi; }
+    if (m <= 0i64) {
+        LineId:lid0 = relay line_open(s, para, line_byte_lo, line_byte_hi);
+        s.line.runs = 0i64;
+        pass lid0;
+    }
+    if (m >= s.scratch.chars.count) { relay scratch_reserve(s, m); }
+    LineId:lid = relay line_open(s, para, line_byte_lo, line_byte_hi);
+    s.line.runs = raw reorder_line_body(s, slot, line_byte_lo, line_byte_hi, m);
+    pass lid;
+};
+
+// PORT-BIDI-07 public entry: number of visual runs in the current line `id`.
+pub func:line_run_count = int64(BidiSession->:s, LineId:id) {
+    relay line_check(s, id);
+    pass s.line.runs;
+};
+
+// Internal/WP-11..14 helper: reads the `idx`-th visual BidiRun (0 <= idx < s.line.runs) of the
+// current line, handling both PARA_PURE_LTR and scratch-backed lines.
+pub func:line_run_at = BidiRun(BidiSession->:s, int64:idx) never fails {
+    int64:slot = s.line.para;
+    if ((slot < 0i64) || (slot >= s.paras.count) || (idx < 0i64) || (idx >= s.line.runs)) {
+        pass BidiRun{ byte_start: 0i64, byte_end: 0i64, level: 0u8, dir: RunDir.Ltr, flags: 0u8 };
+    }
+    if ((s.paras[slot].flags & PARA_PURE_LTR) != 0u32) {
+        pass BidiRun{
+            byte_start: s.line.byte_lo,
+            byte_end: s.line.byte_hi,
+            level: 0u8,
+            dir: RunDir.Ltr,
+            flags: 0u8
+        };
+    }
+    if ((idx >= s.scratch.chars.count) || (idx >= s.scratch.link.count) || (idx >= s.scratch.order.count)) {
+        pass BidiRun{ byte_start: 0i64, byte_end: 0i64, level: 0u8, dir: RunDir.Ltr, flags: 0u8 };
+    }
+    uint8:lv = s.scratch.chars[idx].level;
+    uint8:fl = s.scratch.chars[idx].props;
+    pass BidiRun{
+        byte_start: s.scratch.link[idx] => int64,
+        byte_end: s.scratch.order[idx] => int64,
+        level: lv,
+        dir: is ((lv & 1u8) != 0u8) : RunDir.Rtl : RunDir.Ltr,
+        flags: fl
+    };
+};
+
+func:line_post_l1_levels_body = int64(
+    BidiSession->:s, int64:slot, int64:lo, int64:hi, uint8[]:out_levels
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count) || ((s.paras[slot].flags & PARA_PURE_LTR) != 0u32)) {
+        pass 0i64;
+    }
+    int64:m = raw count_line_chars(s, slot, lo, hi);
+    if ((m <= 0i64) || (m > out_levels.len) || (m > s.scratch.strong_l.count)) { pass 0i64; }
+    int64:k = 0i64;
+    while (k < m) decreases (m - k) {
+        int32:st = s.scratch.strong_l[k];
+        out_levels[k] = is ((st & L1_X9_BIT) != 0i32) : LEVEL_REMOVED : ((st & L1_LEVEL_MASK) =>! uint8);
+        k = k +% 1i64;
+    }
+    pass m;
+};
+
+// Writes each character's post-L1 level (0..126, or LEVEL_REMOVED=255u8 at X9-removed
+// characters) for a non-PARA_PURE_LTR line into `out_levels` and returns the character count.
+pub func:line_post_l1_levels = int64(
+    BidiSession->:s, LineId:id, uint8[]:out_levels
+) {
+    relay line_check(s, id);
+    pass (raw line_post_l1_levels_body(s, s.line.para, s.line.byte_lo, s.line.byte_hi, out_levels));
+};
+
+func:line_visual_char_order_body = int64(
+    BidiSession->:s, int64:slot, int64:lo, int64:hi, int64:runs,
+    int32[]:vis_to_log, int32[]:log_to_vis
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count) || ((s.paras[slot].flags & PARA_PURE_LTR) != 0u32)) {
+        pass 0i64;
+    }
+    int64:m = raw count_line_chars(s, slot, lo, hi);
+    if ((m <= 0i64) || (runs <= 0i64)
+        || (m > vis_to_log.len) || (m > log_to_vis.len)
+        || (m > s.scratch.strong_l.count)
+        || (runs > s.scratch.chars.count) || (runs > s.scratch.link.count)
+        || (runs > s.scratch.order.count) || (runs > s.scratch.strong_r.count)) {
+        pass 0i64;
+    }
+    int64:k = 0i64;
+    while (k < m) decreases (m - k) {
+        log_to_vis[k] = -1i32;
+        k = k +% 1i64;
+    }
+
+    int64:v = 0i64;
+    int64:r = 0i64;
+    while (r < runs) decreases (runs - r) {
+        int64:rs = s.scratch.link[r] => int64;
+        int64:re = s.scratch.order[r] => int64;
+        uint8:rlvl = s.scratch.chars[r].level;
+        int64:c_lo = s.scratch.strong_r[r] => int64;
+        int64:rc = raw count_line_chars(s, slot, rs, re);
+        int64:c_hi = c_lo +% rc;
+        if ((c_lo >= 0i64) && (c_hi <= m)) {
+            if ((rlvl & 1u8) == 0u8) {
+                int64:j = c_lo;
+                while (j < c_hi) decreases (c_hi - j) {
+                    if ((s.scratch.strong_l[j] & L1_X9_BIT) == 0i32) {
+                        if (v < m) {
+                            vis_to_log[v] = j =>! int32;
+                            log_to_vis[j] = v =>! int32;
+                            v = v +% 1i64;
+                        }
+                    }
+                    j = j +% 1i64;
+                }
+            } else {
+                int64:j = c_hi -% 1i64;
+                while (j >= c_lo) decreases (j - c_lo + 1i64) {
+                    if ((s.scratch.strong_l[j] & L1_X9_BIT) == 0i32) {
+                        if (v < m) {
+                            vis_to_log[v] = j =>! int32;
+                            log_to_vis[j] = v =>! int32;
+                            v = v +% 1i64;
+                        }
+                    }
+                    j = j -% 1i64;
+                }
+            }
+        }
+        r = r +% 1i64;
+    }
+    pass v;
+};
+
+// Writes the L2 character-level visual order (0-based within the line, omitting X9-removed
+// characters) into `vis_to_log[0..vlen]` and its inverse into `log_to_vis[0..m]` (-1 at X9),
+// returning `vlen`.
+pub func:line_visual_char_order = int64(
+    BidiSession->:s, LineId:id, int32[]:vis_to_log, int32[]:log_to_vis
+) {
+    relay line_check(s, id);
+    pass (raw line_visual_char_order_body(
+        s, s.line.para, s.line.byte_lo, s.line.byte_hi, s.line.runs, vis_to_log, log_to_vis
+    ));
+};

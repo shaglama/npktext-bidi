@@ -35,6 +35,12 @@
     ],
     "unproven": {}
   },
+  "wp11_l1_l2": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
+  },
   "wp15_trojan": {
     "domains": [
       "interval"

@@ -1,0 +1,1376 @@
+// WP-17 (Stage 3, AT-BIDI-16..19): Native zero-libc Unicode 18.0.0 UAX #9 conformance,
+// generated-vector differential, and long-paragraph scaling/memory/lifecycle runner.
+//
+// Usage:
+//   bidi_conformance_runner biditest <BidiTest.txt>          (AT-BIDI-16: 770,241 cases)
+//   bidi_conformance_runner chartest <BidiCharacterTest.txt> (AT-BIDI-17:  91,707 cases)
+//   bidi_conformance_runner diff <in.bin> <out.bin>          (AT-BIDI-18: differential batch)
+//   bidi_conformance_runner stress                           (AT-BIDI-19: scaling/mem/limits)
+mod:bidi_conformance_runner;
+
+use "../api/npktext_bidi_api.npk".*;
+use "../session/bidi_session.npk".{CharSlot, LEVEL_REMOVED, para_open, para_index};
+use "../session/utf8_fastpath.npk".{Utf8Step, utf8_decode_next};
+use "../core/paragraph_p1_p3.npk".{link_isolates, resolve_paragraph_level};
+use "../core/explicit_x1_x8.npk".{resolve_explicit_x1_x8};
+use "../core/isolating_runs_x9_x10.npk".{
+    IrsIter, IrsSpan, is_x9_removed_class, apply_x9_mark, irs_iter_init, irs_next
+};
+use "../core/weak_w1_w7.npk".{resolve_weak_w1_w7};
+use "../core/brackets_n0_n2.npk".{resolve_neutrals_n0_n2};
+use "../core/implicit_i1_i2.npk".{resolve_implicit_i1_i2, store_segment_bytes};
+use "../layout/reorder_l1_l4.npk".{line_post_l1_levels, line_visual_char_order};
+
+fixed int64:SYS_WRITE = 1i64;
+fixed int64:EXPECTED_BIDI_TEST = 770241i64;
+fixed int64:EXPECTED_CHAR_TEST = 91707i64;
+
+fixed uint32:CP_ALEF = 1488u32;   // U+05D0
+fixed uint32:CP_BET  = 1489u32;   // U+05D1
+fixed uint32:CP_GIM  = 1490u32;   // U+05D2
+fixed uint32:CP_DAL  = 1491u32;   // U+05D3
+fixed uint32:CP_LRE  = 8234u32;   // U+202A
+fixed uint32:CP_RLE  = 8235u32;   // U+202B
+fixed uint32:CP_PDF  = 8236u32;   // U+202C
+fixed uint32:CP_LRI  = 8294u32;   // U+2066
+fixed uint32:CP_RLI  = 8295u32;   // U+2067
+fixed uint32:CP_PDI  = 8297u32;   // U+2069
+
+// --- Low-level stdout & string/file helpers --------------------------------
+
+func:write_all = NIL(int64:stream_id, uint8[]:src) never fails {
+    int64:done = 0i64;
+    while (done < src.len) decreases (src.len - done) {
+        uint8[]:rest = src[done...src.len];
+        Result<int64>:r = sys(SYS_WRITE, stream_id, rest.ptr, rest.len);
+        if (r.is_error) { pass NIL; }
+        if (r.value <= 0i64) { pass NIL; }
+        done = done +% r.value;
+    }
+    pass NIL;
+};
+
+func:say = NIL(int64:stream_id, string:text) never fails {
+    string:line = string_concat(text, "\n");
+    fixed uint8[]:raw_b = string_bytes(line);
+    buffer:copy = buffer_new(is (raw_b.len > 0i64) : raw_b.len : 1i64);
+    int64:i = 0i64;
+    while (i < raw_b.len) decreases (raw_b.len - i) {
+        copy[i] = raw_b[i];
+        i = i +% 1i64;
+    }
+    drop write_all(stream_id, copy[0i64...raw_b.len]);
+    pass NIL;
+};
+
+func:arg_str = string(cstring[]:argv, int64:idx) never fails {
+    if ((idx < 0i64) || (idx >= argv.len)) { pass ""; }
+    pass string_concat(string_from_bytes(argv[idx].ptr, argv[idx].len), "");
+};
+
+func:err_code = int32(Error:e) never fails {
+    pick (e) {
+        (BidiParaTooLong) { pass 1i32; },
+        (BidiNoSlot)      { pass 2i32; },
+        (BidiStaleHandle) { pass 3i32; },
+        (BidiBadRange)    { pass 4i32; },
+        (*)               { pass 5i32; }
+    }
+};
+
+func:is_space = bool(uint8:c) pure never fails {
+    pass ((c == 32u8) || (c == 9u8) || (c == 13u8));
+};
+
+func:hex_val = int64(uint8:c) pure never fails {
+    if ((c >= 48u8) && (c <= 57u8)) { pass ((c => int64) - 48i64); }
+    if ((c >= 65u8) && (c <= 70u8)) { pass ((c => int64) - 55i64); }
+    if ((c >= 97u8) && (c <= 102u8)) { pass ((c => int64) - 87i64); }
+    pass -1i64;
+};
+
+func:parse_dec = int64(fixed uint8[]:src, int64:lo, int64:hi) never fails {
+    if ((lo >= hi) || ((hi - lo) > 12i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = lo;
+    while (i < hi) decreases (hi - i) {
+        uint8:c = src[i];
+        if ((c < 48u8) || (c > 57u8)) { pass -1i64; }
+        v = (v * 10i64) + ((c => int64) - 48i64);
+        i = i +% 1i64;
+    }
+    pass v;
+};
+
+func:parse_hex = int64(fixed uint8[]:src, int64:lo, int64:hi) never fails {
+    if ((lo >= hi) || ((hi - lo) > 8i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = lo;
+    while (i < hi) decreases (hi - i) {
+        int64:d = raw hex_val(src[i]);
+        if (d < 0i64) { pass -1i64; }
+        v = (v << 4i64) | d;
+        i = i +% 1i64;
+    }
+    pass v;
+};
+
+// Exact lookup of the 23 Unicode 18.0.0 BidiClass names (0..22, or 255u8 if unknown).
+func:parse_bidi_class = uint8(fixed uint8[]:src, int64:lo, int64:hi) never fails {
+    int64:n = hi -% lo;
+    if (n == 1i64) {
+        uint8:c0 = src[lo];
+        if (c0 == 76u8) { pass 0u8; }    // L
+        if (c0 == 82u8) { pass 1u8; }    // R
+        if (c0 == 66u8) { pass 10u8; }   // B
+        if (c0 == 83u8) { pass 11u8; }   // S
+        pass 255u8;
+    }
+    if (n == 2i64) {
+        uint8:c0 = src[lo];
+        uint8:c1 = src[lo +% 1i64];
+        if ((c0 == 65u8) && (c1 == 76u8)) { pass 2u8; }    // AL
+        if ((c0 == 69u8) && (c1 == 78u8)) { pass 3u8; }    // EN
+        if ((c0 == 69u8) && (c1 == 83u8)) { pass 4u8; }    // ES
+        if ((c0 == 69u8) && (c1 == 84u8)) { pass 5u8; }    // ET
+        if ((c0 == 65u8) && (c1 == 78u8)) { pass 6u8; }    // AN
+        if ((c0 == 67u8) && (c1 == 83u8)) { pass 7u8; }    // CS
+        if ((c0 == 66u8) && (c1 == 78u8)) { pass 9u8; }    // BN
+        if ((c0 == 87u8) && (c1 == 83u8)) { pass 12u8; }   // WS
+        if ((c0 == 79u8) && (c1 == 78u8)) { pass 13u8; }   // ON
+        pass 255u8;
+    }
+    if (n == 3i64) {
+        uint8:c0 = src[lo];
+        uint8:c1 = src[lo +% 1i64];
+        uint8:c2 = src[lo +% 2i64];
+        if ((c0 == 78u8) && (c1 == 83u8) && (c2 == 77u8)) { pass 8u8; }    // NSM
+        if ((c0 == 76u8) && (c1 == 82u8) && (c2 == 69u8)) { pass 14u8; }   // LRE
+        if ((c0 == 76u8) && (c1 == 82u8) && (c2 == 79u8)) { pass 15u8; }   // LRO
+        if ((c0 == 82u8) && (c1 == 76u8) && (c2 == 69u8)) { pass 16u8; }   // RLE
+        if ((c0 == 82u8) && (c1 == 76u8) && (c2 == 79u8)) { pass 17u8; }   // RLO
+        if ((c0 == 80u8) && (c1 == 68u8) && (c2 == 70u8)) { pass 18u8; }   // PDF
+        if ((c0 == 76u8) && (c1 == 82u8) && (c2 == 73u8)) { pass 19u8; }   // LRI
+        if ((c0 == 82u8) && (c1 == 76u8) && (c2 == 73u8)) { pass 20u8; }   // RLI
+        if ((c0 == 70u8) && (c1 == 83u8) && (c2 == 73u8)) { pass 21u8; }   // FSI
+        if ((c0 == 80u8) && (c1 == 68u8) && (c2 == 73u8)) { pass 22u8; }   // PDI
+        pass 255u8;
+    }
+    pass 255u8;
+};
+
+func:starts_with_bytes = bool(fixed uint8[]:src, int64:lo, int64:hi, fixed uint8[]:pat) never fails {
+    if ((hi -% lo) < pat.len) { pass false; }
+    int64:i = 0i64;
+    while (i < pat.len) decreases (pat.len - i) {
+        if (src[lo +% i] != pat[i]) { pass false; }
+        i = i +% 1i64;
+    }
+    pass true;
+};
+
+func:encode_utf8_cp = int64(uint8[]:dst, int64:at, uint32:cp) never fails {
+    if (cp < 128u32) {
+        dst[at] = cp =>! uint8;
+        pass (at +% 1i64);
+    }
+    if (cp < 2048u32) {
+        dst[at] = (192u32 | (cp >> 6u32)) =>! uint8;
+        dst[at +% 1i64] = (128u32 | (cp & 63u32)) =>! uint8;
+        pass (at +% 2i64);
+    }
+    if (cp < 65536u32) {
+        dst[at] = (224u32 | (cp >> 12u32)) =>! uint8;
+        dst[at +% 1i64] = (128u32 | ((cp >> 6u32) & 63u32)) =>! uint8;
+        dst[at +% 2i64] = (128u32 | (cp & 63u32)) =>! uint8;
+        pass (at +% 3i64);
+    }
+    dst[at] = (240u32 | (cp >> 18u32)) =>! uint8;
+    dst[at +% 1i64] = (128u32 | ((cp >> 12u32) & 63u32)) =>! uint8;
+    dst[at +% 2i64] = (128u32 | ((cp >> 6u32) & 63u32)) =>! uint8;
+    dst[at +% 3i64] = (128u32 | (cp & 63u32)) =>! uint8;
+    pass (at +% 4i64);
+};
+
+// ===========================================================================
+// AT-BIDI-16: Native Unicode 18.0.0 BidiTest.txt runner (770,241 cases)
+// ===========================================================================
+
+// Runs the exact core UAX #9 library pipeline (P2..L2) on a class array `cls[0..n]`.
+func:run_one_class_case = int32(
+    BidiSession->:s, fixed uint8[]:cls, int64:n, ParagraphDir:dir,
+    fixed uint8[]:want_levels, fixed int32[]:want_order, int64:want_order_len,
+    uint8[]:got_levels, int32[]:got_order, int32[]:log_to_vis
+) never fails {
+    if (n <= 0i64) {
+        pass (is ((want_levels.len == 0i64) && (want_order_len == 0i64)) : 0i32 : 11i32);
+    }
+    Result<ParaId>:rp = para_open(s, n, n);
+    if (rp.is_error) { pass 12i32; }
+    ParaId:para_id = rp.value;
+    Result<int64>:rslot = para_index(s, para_id);
+    if (rslot.is_error) { pass 13i32; }
+    int64:slot = rslot.value;
+
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:c = cls[i];
+        s.scratch.chars[i] = CharSlot{ props: c, kind: c, level: 0u8, len: 1u8 };
+        i = i +% 1i64;
+    }
+
+    drop link_isolates(s.scratch.chars[0i64...n], s.scratch.link[0i64...n], s.scratch.order[0i64...n]);
+    uint8:seg_lvl = raw resolve_paragraph_level(s.scratch.chars[0i64...n], s.scratch.link[0i64...n], dir);
+    discard(raw resolve_explicit_x1_x8(s.scratch.chars[0i64...n], s.scratch.link[0i64...n], seg_lvl));
+    discard(raw apply_x9_mark(s.scratch.chars[0i64...n]));
+
+    IrsIter:it = raw irs_iter_init(seg_lvl);
+    while (it.scan < n) decreases (n - it.scan) {
+        IrsSpan:sp = raw irs_next(
+            @it, s.scratch.chars[0i64...n], s.scratch.link[0i64...n], s.scratch.order[0i64...n]
+        );
+        if (sp.len == 0i64) { break; }
+        drop resolve_weak_w1_w7(s.scratch.chars[0i64...n], s.scratch.order[0i64...sp.len], sp.sos);
+        drop resolve_neutrals_n0_n2(
+            s.scratch.chars[0i64...n], s.scratch.link[0i64...n], s.scratch.order[0i64...sp.len],
+            sp.level, sp.sos, sp.eos,
+            s.scratch.pair[0i64...sp.len],
+            s.scratch.strong_l[0i64...(sp.len +% 1i64)],
+            s.scratch.strong_r[0i64...(sp.len +% 1i64)]
+        );
+    }
+    drop resolve_implicit_i1_i2(s.scratch.chars[0i64...n]);
+    discard(raw store_segment_bytes(s, slot, 0i64, n, n, seg_lvl));
+
+    Result<LineId>:rlid = reorder_line(s, para_id, 0i64, n);
+    if (rlid.is_error) { pass 14i32; }
+    LineId:lid = rlid.value;
+
+    Result<int64>:rl = line_post_l1_levels(s, lid, got_levels);
+    if (rl.is_error) { pass 15i32; }
+    if (rl.value != n) { pass 16i32; }
+
+    Result<int64>:rv = line_visual_char_order(s, lid, got_order, log_to_vis);
+    if (rv.is_error) { pass 17i32; }
+    int64:vlen = rv.value;
+
+    Result<NIL>:rrel = release_paragraph(s, para_id);
+    if (rrel.is_error) { pass 18i32; }
+
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (got_levels[i] != want_levels[i]) { pass 19i32; }
+        i = i +% 1i64;
+    }
+    if (vlen != want_order_len) { pass 20i32; }
+    i = 0i64;
+    while (i < vlen) decreases (vlen - i) {
+        if (got_order[i] != want_order[i]) { pass 21i32; }
+        i = i +% 1i64;
+    }
+    pass 0i32;
+};
+
+func:cmd_biditest = int32(cstring:path) never fails {
+    int64:t0 = mono_now();
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) {
+        drop say(2i64, "AT-BIDI-16 FAIL: cannot read BidiTest.txt");
+        pass 2i32;
+    }
+    fixed uint8[]:data = string_bytes(rd.value);
+    int64:total_bytes = data.len;
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    uint8[512]:want_levels = [];
+    int32[512]:want_order = [];
+    uint8[512]:in_classes = [];
+    uint8[512]:got_levels = [];
+    int32[512]:got_order = [];
+    int32[512]:log_to_vis = [];
+
+    int64:want_levels_len = 0i64;
+    int64:want_order_len = 0i64;
+    int64:checked = 0i64;
+    int64:lineno = 0i64;
+    int64:pos = 0i64;
+
+    fixed uint8[]:pat_levels = string_bytes("@Levels:");
+    fixed uint8[]:pat_reorder = string_bytes("@Reorder:");
+
+    while (pos < total_bytes) decreases (total_bytes - pos) {
+        lineno = lineno +% 1i64;
+        int64:line_start = pos;
+        while ((pos < total_bytes) && (data[pos] != 10u8)) decreases (total_bytes - pos) {
+            pos = pos +% 1i64;
+        }
+        int64:line_end = pos;
+        if (pos < total_bytes) { pos = pos +% 1i64; }
+
+        // Strip '#' comment
+        int64:eff_end = line_start;
+        while ((eff_end < line_end) && (data[eff_end] != 35u8)) decreases (line_end - eff_end) {
+            eff_end = eff_end +% 1i64;
+        }
+        // Trim leading and trailing spaces
+        int64:lo = line_start;
+        while ((lo < eff_end) && (raw is_space(data[lo]))) decreases (eff_end - lo) { lo = lo +% 1i64; }
+        int64:hi = eff_end;
+        while ((hi > lo) && (raw is_space(data[hi -% 1i64]))) decreases (hi - lo) { hi = hi -% 1i64; }
+        if (lo >= hi) { continue; }
+
+        if (raw starts_with_bytes(data, lo, hi, pat_levels)) {
+            want_levels_len = 0i64;
+            int64:p = lo +% 8i64;
+            while (p < hi) decreases (hi - p) {
+                while ((p < hi) && (raw is_space(data[p]))) decreases (hi - p) { p = p +% 1i64; }
+                if (p >= hi) { break; }
+                int64:ts = p;
+                while ((p < hi) && (!(raw is_space(data[p])))) decreases (hi - p) { p = p +% 1i64; }
+                if (want_levels_len >= 512i64) {
+                    drop say(2i64, string_concat("AT-BIDI-16 FAIL: levels overflow at line ", int_to_string(lineno)));
+                    pass 3i32;
+                }
+                if (((p -% ts) == 1i64) && (data[ts] == 120u8)) {
+                    want_levels[want_levels_len] = LEVEL_REMOVED;
+                } else {
+                    int64:lv = raw parse_dec(data, ts, p);
+                    if ((lv < 0i64) || (lv > 126i64)) {
+                        drop say(2i64, string_concat("AT-BIDI-16 FAIL: bad level at line ", int_to_string(lineno)));
+                        pass 4i32;
+                    }
+                    want_levels[want_levels_len] = lv =>! uint8;
+                }
+                want_levels_len = want_levels_len +% 1i64;
+            }
+            continue;
+        }
+
+        if (raw starts_with_bytes(data, lo, hi, pat_reorder)) {
+            want_order_len = 0i64;
+            int64:p = lo +% 9i64;
+            while (p < hi) decreases (hi - p) {
+                while ((p < hi) && (raw is_space(data[p]))) decreases (hi - p) { p = p +% 1i64; }
+                if (p >= hi) { break; }
+                int64:ts = p;
+                while ((p < hi) && (!(raw is_space(data[p])))) decreases (hi - p) { p = p +% 1i64; }
+                if (want_order_len >= 512i64) {
+                    drop say(2i64, string_concat("AT-BIDI-16 FAIL: reorder overflow at line ", int_to_string(lineno)));
+                    pass 5i32;
+                }
+                int64:idx = raw parse_dec(data, ts, p);
+                if (idx < 0i64) {
+                    drop say(2i64, string_concat("AT-BIDI-16 FAIL: bad reorder idx at line ", int_to_string(lineno)));
+                    pass 6i32;
+                }
+                want_order[want_order_len] = idx =>! int32;
+                want_order_len = want_order_len +% 1i64;
+            }
+            continue;
+        }
+
+        // Data line: <class sequence>; <hex bitset>
+        int64:semi = lo;
+        while ((semi < hi) && (data[semi] != 59u8)) decreases (hi - semi) { semi = semi +% 1i64; }
+        if (semi >= hi) {
+            drop say(2i64, string_concat("AT-BIDI-16 FAIL: missing semicolon at line ", int_to_string(lineno)));
+            pass 7i32;
+        }
+        int64:n = 0i64;
+        int64:p = lo;
+        while (p < semi) decreases (semi - p) {
+            while ((p < semi) && (raw is_space(data[p]))) decreases (semi - p) { p = p +% 1i64; }
+            if (p >= semi) { break; }
+            int64:ts = p;
+            while ((p < semi) && (!(raw is_space(data[p])))) decreases (semi - p) { p = p +% 1i64; }
+            if (n >= 512i64) {
+                drop say(2i64, string_concat("AT-BIDI-16 FAIL: class seq overflow at line ", int_to_string(lineno)));
+                pass 8i32;
+            }
+            uint8:cls = raw parse_bidi_class(data, ts, p);
+            if (cls == 255u8) {
+                drop say(2i64, string_concat("AT-BIDI-16 FAIL: unknown BidiClass at line ", int_to_string(lineno)));
+                pass 9i32;
+            }
+            in_classes[n] = cls;
+            n = n +% 1i64;
+        }
+        if (n != want_levels_len) {
+            drop say(2i64, string_concat("AT-BIDI-16 FAIL: seq length mismatch at line ", int_to_string(lineno)));
+            pass 10i32;
+        }
+
+        int64:bs_lo = semi +% 1i64;
+        while ((bs_lo < hi) && (raw is_space(data[bs_lo]))) decreases (hi - bs_lo) { bs_lo = bs_lo +% 1i64; }
+        int64:bitset = raw parse_hex(data, bs_lo, hi);
+        if ((bitset <= 0i64) || ((bitset & (~7i64)) != 0i64)) {
+            drop say(2i64, string_concat("AT-BIDI-16 FAIL: invalid bitset at line ", int_to_string(lineno)));
+            pass 11i32;
+        }
+
+        if ((bitset & 1i64) != 0i64) {
+            int32:rc = raw run_one_class_case(
+                @sess, in_classes[0i64...n], n, ParagraphDir.AutoLtr,
+                want_levels[0i64...n], want_order[0i64...want_order_len], want_order_len,
+                got_levels[0i64...512i64], got_order[0i64...512i64], log_to_vis[0i64...512i64]
+            );
+            if (rc != 0i32) {
+                drop say(2i64, string_concat(
+                    string_concat("AT-BIDI-16 FAIL: AutoLtr mismatch rc=", int_to_string(rc => int64)),
+                    string_concat(" at line ", int_to_string(lineno))
+                ));
+                pass rc;
+            }
+            checked = checked +% 1i64;
+        }
+        if ((bitset & 2i64) != 0i64) {
+            int32:rc = raw run_one_class_case(
+                @sess, in_classes[0i64...n], n, ParagraphDir.FixedLtr,
+                want_levels[0i64...n], want_order[0i64...want_order_len], want_order_len,
+                got_levels[0i64...512i64], got_order[0i64...512i64], log_to_vis[0i64...512i64]
+            );
+            if (rc != 0i32) {
+                drop say(2i64, string_concat(
+                    string_concat("AT-BIDI-16 FAIL: FixedLtr mismatch rc=", int_to_string(rc => int64)),
+                    string_concat(" at line ", int_to_string(lineno))
+                ));
+                pass rc;
+            }
+            checked = checked +% 1i64;
+        }
+        if ((bitset & 4i64) != 0i64) {
+            int32:rc = raw run_one_class_case(
+                @sess, in_classes[0i64...n], n, ParagraphDir.FixedRtl,
+                want_levels[0i64...n], want_order[0i64...want_order_len], want_order_len,
+                got_levels[0i64...512i64], got_order[0i64...512i64], log_to_vis[0i64...512i64]
+            );
+            if (rc != 0i32) {
+                drop say(2i64, string_concat(
+                    string_concat("AT-BIDI-16 FAIL: FixedRtl mismatch rc=", int_to_string(rc => int64)),
+                    string_concat(" at line ", int_to_string(lineno))
+                ));
+                pass rc;
+            }
+            checked = checked +% 1i64;
+        }
+    }
+
+    int64:ms = (mono_now() -% t0) / 1000000i64;
+    if (checked != EXPECTED_BIDI_TEST) {
+        drop say(2i64, string_concat("AT-BIDI-16 FAIL: checked ", int_to_string(checked)));
+        pass 25i32;
+    }
+    drop say(1i64, string_concat(
+        string_concat("AT-BIDI-16 PASS: ", int_to_string(checked)),
+        string_concat("/770241 BidiTest.txt cases passed (0 skipped) in ", string_concat(int_to_string(ms), " ms"))
+    ));
+    pass 0i32;
+};
+
+// ===========================================================================
+// AT-BIDI-17: Native Unicode 18.0.0 BidiCharacterTest.txt runner (91,707 cases)
+// ===========================================================================
+
+func:cmd_chartest = int32(cstring:path) never fails {
+    int64:t0 = mono_now();
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) {
+        drop say(2i64, "AT-BIDI-17 FAIL: cannot read BidiCharacterTest.txt");
+        pass 2i32;
+    }
+    fixed uint8[]:data = string_bytes(rd.value);
+    int64:total_bytes = data.len;
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    uint32[512]:cps = [];
+    uint8[2048]:utf8 = [];
+    uint8[512]:want_levels = [];
+    int32[512]:want_order = [];
+    uint8[512]:got_levels = [];
+    int32[512]:got_order = [];
+    int32[512]:log_to_vis = [];
+    BidiRun[2]:pure_runs = [];
+
+    int64:checked = 0i64;
+    int64:pure_hits = 0i64;
+    int64:lineno = 0i64;
+    int64:pos = 0i64;
+
+    while (pos < total_bytes) decreases (total_bytes - pos) {
+        lineno = lineno +% 1i64;
+        int64:line_start = pos;
+        while ((pos < total_bytes) && (data[pos] != 10u8)) decreases (total_bytes - pos) {
+            pos = pos +% 1i64;
+        }
+        int64:line_end = pos;
+        if (pos < total_bytes) { pos = pos +% 1i64; }
+
+        int64:eff_end = line_start;
+        while ((eff_end < line_end) && (data[eff_end] != 35u8)) decreases (line_end - eff_end) {
+            eff_end = eff_end +% 1i64;
+        }
+        int64:lo = line_start;
+        while ((lo < eff_end) && (raw is_space(data[lo]))) decreases (eff_end - lo) { lo = lo +% 1i64; }
+        int64:hi = eff_end;
+        while ((hi > lo) && (raw is_space(data[hi -% 1i64]))) decreases (hi - lo) { hi = hi -% 1i64; }
+        if (lo >= hi) { continue; }
+
+        // Locate the 4 semicolons separating f0;f1;f2;f3;f4.
+        int64[4]:semis = [];
+        int64:sc = 0i64;
+        int64:p = lo;
+        while ((p < hi) && (sc < 4i64)) decreases (hi - p) {
+            if (data[p] == 59u8) {
+                semis[sc] = p;
+                sc = sc +% 1i64;
+            }
+            p = p +% 1i64;
+        }
+        if (sc != 4i64) {
+            drop say(2i64, string_concat("AT-BIDI-17 FAIL: expected 5 fields at line ", int_to_string(lineno)));
+            pass 3i32;
+        }
+
+        // Field 0: hex code points -> cps[] and utf8[]
+        int64:ncp = 0i64;
+        int64:blen = 0i64;
+        p = lo;
+        int64:f0_hi = semis[0i64];
+        while (p < f0_hi) decreases (f0_hi - p) {
+            while ((p < f0_hi) && (raw is_space(data[p]))) decreases (f0_hi - p) { p = p +% 1i64; }
+            if (p >= f0_hi) { break; }
+            int64:ts = p;
+            while ((p < f0_hi) && (!(raw is_space(data[p])))) decreases (f0_hi - p) { p = p +% 1i64; }
+            int64:cpv = raw parse_hex(data, ts, p);
+            if ((cpv < 0i64) || (cpv > 1114111i64) || (ncp >= 512i64) || (blen > 2044i64)) {
+                drop say(2i64, string_concat("AT-BIDI-17 FAIL: bad cp at line ", int_to_string(lineno)));
+                pass 4i32;
+            }
+            uint32:cp = cpv =>! uint32;
+            cps[ncp] = cp;
+            ncp = ncp +% 1i64;
+            blen = raw encode_utf8_cp(utf8[0i64...2048i64], blen, cp);
+        }
+
+        // Field 1: para_dir (0=FixedLtr, 1=FixedRtl, 2=AutoLtr)
+        int64:f1_lo = semis[0i64] +% 1i64;
+        int64:f1_hi = semis[1i64];
+        while ((f1_lo < f1_hi) && (raw is_space(data[f1_lo]))) decreases (f1_hi - f1_lo) { f1_lo = f1_lo +% 1i64; }
+        while ((f1_hi > f1_lo) && (raw is_space(data[f1_hi -% 1i64]))) decreases (f1_hi - f1_lo) { f1_hi = f1_hi -% 1i64; }
+        int64:dir_num = raw parse_dec(data, f1_lo, f1_hi);
+        ParagraphDir:dir = ParagraphDir.AutoLtr;
+        if (dir_num == 0i64) {
+            dir = ParagraphDir.FixedLtr;
+        } else if (dir_num == 1i64) {
+            dir = ParagraphDir.FixedRtl;
+        } else if (dir_num == 2i64) {
+            dir = ParagraphDir.AutoLtr;
+        } else {
+            drop say(2i64, string_concat("AT-BIDI-17 FAIL: bad para_dir at line ", int_to_string(lineno)));
+            pass 5i32;
+        }
+
+        // Field 2: want_para_lvl (0 or 1)
+        int64:f2_lo = semis[1i64] +% 1i64;
+        int64:f2_hi = semis[2i64];
+        while ((f2_lo < f2_hi) && (raw is_space(data[f2_lo]))) decreases (f2_hi - f2_lo) { f2_lo = f2_lo +% 1i64; }
+        while ((f2_hi > f2_lo) && (raw is_space(data[f2_hi -% 1i64]))) decreases (f2_hi - f2_lo) { f2_hi = f2_hi -% 1i64; }
+        int64:wpl = raw parse_dec(data, f2_lo, f2_hi);
+        if ((wpl != 0i64) && (wpl != 1i64)) {
+            drop say(2i64, string_concat("AT-BIDI-17 FAIL: bad para_level at line ", int_to_string(lineno)));
+            pass 6i32;
+        }
+        uint8:want_para_lvl = wpl =>! uint8;
+
+        // Field 3: want_levels
+        int64:wl_len = 0i64;
+        p = semis[2i64] +% 1i64;
+        int64:f3_hi = semis[3i64];
+        while (p < f3_hi) decreases (f3_hi - p) {
+            while ((p < f3_hi) && (raw is_space(data[p]))) decreases (f3_hi - p) { p = p +% 1i64; }
+            if (p >= f3_hi) { break; }
+            int64:ts = p;
+            while ((p < f3_hi) && (!(raw is_space(data[p])))) decreases (f3_hi - p) { p = p +% 1i64; }
+            if (wl_len >= 512i64) { pass 7i32; }
+            if (((p -% ts) == 1i64) && (data[ts] == 120u8)) {
+                want_levels[wl_len] = LEVEL_REMOVED;
+            } else {
+                int64:lv = raw parse_dec(data, ts, p);
+                if ((lv < 0i64) || (lv > 126i64)) { pass 8i32; }
+                want_levels[wl_len] = lv =>! uint8;
+            }
+            wl_len = wl_len +% 1i64;
+        }
+        if (wl_len != ncp) {
+            drop say(2i64, string_concat("AT-BIDI-17 FAIL: level count mismatch at line ", int_to_string(lineno)));
+            pass 9i32;
+        }
+
+        // Field 4: want_order
+        int64:wo_len = 0i64;
+        p = semis[3i64] +% 1i64;
+        while (p < hi) decreases (hi - p) {
+            while ((p < hi) && (raw is_space(data[p]))) decreases (hi - p) { p = p +% 1i64; }
+            if (p >= hi) { break; }
+            int64:ts = p;
+            while ((p < hi) && (!(raw is_space(data[p])))) decreases (hi - p) { p = p +% 1i64; }
+            if (wo_len >= 512i64) { pass 10i32; }
+            int64:oi = raw parse_dec(data, ts, p);
+            if (oi < 0i64) { pass 11i32; }
+            want_order[wo_len] = oi =>! int32;
+            wo_len = wo_len +% 1i64;
+        }
+
+        // Run the REAL public UTF-8 API: analyze_paragraph + reorder_line
+        Result<ParaId>:rp = analyze_paragraph(@sess, utf8[0i64...blen], dir);
+        if (rp.is_error) { pass 12i32; }
+        ParaId:para_id = rp.value;
+
+        Result<uint8>:rpl = paragraph_level(@sess, para_id);
+        if (rpl.is_error) { pass 13i32; }
+        if (rpl.value != want_para_lvl) {
+            drop say(2i64, string_concat("AT-BIDI-17 FAIL: para_level mismatch at line ", int_to_string(lineno)));
+            pass 14i32;
+        }
+
+        Result<uint32>:rfl = paragraph_flags(@sess, para_id);
+        if (rfl.is_error) { pass 15i32; }
+        uint32:flags = rfl.value;
+
+        Result<LineId>:rlid = reorder_line(@sess, para_id, 0i64, blen);
+        if (rlid.is_error) { pass 16i32; }
+        LineId:lid = rlid.value;
+
+        int64:got_vlen = 0i64;
+        if ((flags & PARA_PURE_LTR) != 0u32) {
+            pure_hits = pure_hits +% 1i64;
+            Result<int64>:rcnt = line_run_count(@sess, lid);
+            if (rcnt.is_error) { pass 17i32; }
+            int64:exp_runs = is (blen > 0i64) : 1i64 : 0i64;
+            if (rcnt.value != exp_runs) { pass 18i32; }
+            if (blen > 0i64) {
+                Result<int64>:rr = line_runs(@sess, lid, 0i64, pure_runs[0i64...2i64]);
+                if (rr.is_error) { pass 19i32; }
+                if ((rr.value != 1i64) || (pure_runs[0i64].byte_start != 0i64)
+                    || (pure_runs[0i64].byte_end != blen) || (pure_runs[0i64].level != 0u8)
+                    || (pure_runs[0i64].dir != RunDir.Ltr)) {
+                    pass 20i32;
+                }
+            }
+            // Blueprint sec 4.2: pure-LTR path stores O(1) metadata; conformance runner
+            // derives X9 marks directly from original classes (all non-X9 chars have level 0).
+            int64:k = 0i64;
+            while (k < ncp) decreases (ncp - k) {
+                uint8:orig = (raw lookup_bidi_props(cps[k])) & PROP_CLASS;
+                if (raw is_x9_removed_class(orig)) {
+                    got_levels[k] = LEVEL_REMOVED;
+                } else {
+                    got_levels[k] = 0u8;
+                    got_order[got_vlen] = k =>! int32;
+                    got_vlen = got_vlen +% 1i64;
+                }
+                k = k +% 1i64;
+            }
+        } else {
+            Result<int64>:rl = line_post_l1_levels(@sess, lid, got_levels[0i64...512i64]);
+            if (rl.is_error) { pass 21i32; }
+            if (rl.value != ncp) { pass 22i32; }
+            Result<int64>:rv = line_visual_char_order(@sess, lid, got_order[0i64...512i64], log_to_vis[0i64...512i64]);
+            if (rv.is_error) { pass 23i32; }
+            got_vlen = rv.value;
+        }
+
+        Result<NIL>:rrel = release_paragraph(@sess, para_id);
+        if (rrel.is_error) { pass 24i32; }
+
+        int64:i = 0i64;
+        while (i < ncp) decreases (ncp - i) {
+            if (got_levels[i] != want_levels[i]) {
+                drop say(2i64, string_concat("AT-BIDI-17 FAIL: level mismatch at line ", int_to_string(lineno)));
+                pass 25i32;
+            }
+            i = i +% 1i64;
+        }
+        if (got_vlen != wo_len) {
+            drop say(2i64, string_concat("AT-BIDI-17 FAIL: reorder length mismatch at line ", int_to_string(lineno)));
+            pass 26i32;
+        }
+        i = 0i64;
+        while (i < got_vlen) decreases (got_vlen - i) {
+            if (got_order[i] != want_order[i]) {
+                drop say(2i64, string_concat("AT-BIDI-17 FAIL: reorder mismatch at line ", int_to_string(lineno)));
+                pass 27i32;
+            }
+            i = i +% 1i64;
+        }
+        checked = checked +% 1i64;
+    }
+
+    int64:ms = (mono_now() -% t0) / 1000000i64;
+    if (checked != EXPECTED_CHAR_TEST) {
+        drop say(2i64, string_concat("AT-BIDI-17 FAIL: checked ", int_to_string(checked)));
+        pass 28i32;
+    }
+    drop say(1i64, string_concat(
+        string_concat("AT-BIDI-17 PASS: ", int_to_string(checked)),
+        string_concat("/91707 BidiCharacterTest.txt cases passed (0 skipped, pure_ltr_fastpath=",
+            string_concat(int_to_string(pure_hits), string_concat(") in ", string_concat(int_to_string(ms), " ms"))))
+    ));
+    pass 0i32;
+};
+
+// ===========================================================================
+// AT-BIDI-18: Differential UTF-8 batch mode (50,000 generated paragraphs)
+// ===========================================================================
+
+func:get_u32_le = int64(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => int64)
+       | ((src[at +% 1i64] => int64) << 8i64)
+       | ((src[at +% 2i64] => int64) << 16i64)
+       | ((src[at +% 3i64] => int64) << 24i64);
+};
+
+func:append_u16 = NIL(List<uint8>->:out, uint32:v) never fails {
+    drop list_push(out, (v & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 8u32) & 255u32) =>! uint8);
+    pass NIL;
+};
+
+func:append_u32 = NIL(List<uint8>->:out, uint32:v) never fails {
+    drop list_push(out, (v & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 8u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 16u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 24u32) & 255u32) =>! uint8);
+    pass NIL;
+};
+
+func:dir_of_u8 = ParagraphDir(uint8:d) pure never fails {
+    if (d == 1u8) { pass ParagraphDir.AutoRtl; }
+    if (d == 2u8) { pass ParagraphDir.FixedLtr; }
+    if (d == 3u8) { pass ParagraphDir.FixedRtl; }
+    pass ParagraphDir.AutoLtr;
+};
+
+// Input:  u32 count, count * (u8 dir_code, u32 byte_len, byte_len utf8 bytes)
+// Output: count * (u8 para_lvl, u32 n_chars, n_chars u8 levels, u32 vlen, vlen u16 visual_order)
+func:cmd_diff = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 30i32; }
+    fixed uint8[]:blob = string_bytes(rd.value);
+    if (blob.len < 4i64) { pass 31i32; }
+
+    int64:count = raw get_u32_le(blob, 0i64);
+    int64:at = 4i64;
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    List<uint8>:out = raw list_init::<uint8>(1048576i64);
+    uint8[4096]:got_levels = [];
+    int32[4096]:got_order = [];
+    int32[4096]:log_to_vis = [];
+
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        if ((at +% 5i64) > blob.len) { pass 32i32; }
+        ParagraphDir:dir = raw dir_of_u8(blob[at]);
+        int64:blen = raw get_u32_le(blob, at +% 1i64);
+        at = at +% 5i64;
+        if ((at +% blen) > blob.len) { pass 33i32; }
+        fixed uint8[]:utf8 = blob[at...(at +% blen)];
+        at = at +% blen;
+
+        Result<ParaId>:rp = analyze_paragraph(@sess, utf8, dir);
+        if (rp.is_error) { pass 34i32; }
+        ParaId:para_id = rp.value;
+
+        Result<uint8>:rpl = paragraph_level(@sess, para_id);
+        if (rpl.is_error) { pass 35i32; }
+        Result<uint32>:rfl = paragraph_flags(@sess, para_id);
+        if (rfl.is_error) { pass 36i32; }
+        Result<LineId>:rlid = reorder_line(@sess, para_id, 0i64, blen);
+        if (rlid.is_error) { pass 37i32; }
+        LineId:lid = rlid.value;
+
+        int64:nc = 0i64;
+        int64:vlen = 0i64;
+        if ((rfl.value & PARA_PURE_LTR) != 0u32) {
+            int64:bp = 0i64;
+            while ((bp < blen) && (nc < 4096i64)) decreases (blen - bp) {
+                Utf8Step:st = raw utf8_decode_next(utf8, bp);
+                int64:adv = is (st.len > 0u8) : (st.len => int64) : 1i64;
+                uint8:orig = (raw lookup_bidi_props(st.cp)) & PROP_CLASS;
+                if (raw is_x9_removed_class(orig)) {
+                    got_levels[nc] = LEVEL_REMOVED;
+                } else {
+                    got_levels[nc] = 0u8;
+                    got_order[vlen] = nc =>! int32;
+                    vlen = vlen +% 1i64;
+                }
+                nc = nc +% 1i64;
+                bp = bp +% adv;
+            }
+        } else {
+            Result<int64>:rl = line_post_l1_levels(@sess, lid, got_levels[0i64...4096i64]);
+            if (rl.is_error) { pass 38i32; }
+            nc = rl.value;
+            Result<int64>:rv = line_visual_char_order(@sess, lid, got_order[0i64...4096i64], log_to_vis[0i64...4096i64]);
+            if (rv.is_error) { pass 39i32; }
+            vlen = rv.value;
+        }
+
+        Result<NIL>:rrel = release_paragraph(@sess, para_id);
+        if (rrel.is_error) { pass 40i32; }
+
+        drop list_push(@out, rpl.value);
+        drop append_u32(@out, nc =>! uint32);
+        int64:i = 0i64;
+        while (i < nc) decreases (nc - i) {
+            drop list_push(@out, got_levels[i]);
+            i = i +% 1i64;
+        }
+        drop append_u32(@out, vlen =>! uint32);
+        i = 0i64;
+        while (i < vlen) decreases (vlen - i) {
+            drop append_u16(@out, got_order[i] =>! uint32);
+            i = i +% 1i64;
+        }
+        c = c +% 1i64;
+    }
+
+    buffer:b = buffer_new(is (out.count > 0i64) : out.count : 1i64);
+    int64:k = 0i64;
+    while (k < out.count) decreases (out.count - k) {
+        b[k] = out[k];
+        k = k +% 1i64;
+    }
+    fixed uint8[]:v = b[0i64...out.count];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(v.ptr, v.len));
+    pass (is (wr.is_error) : 41i32 : 0i32);
+};
+
+// ===========================================================================
+// AT-BIDI-19: Long paragraphs, scaling, memory bounds, 64 MiB LTR, lifecycle
+// ===========================================================================
+
+func:push_cp_list = NIL(List<uint8>->:buf, uint32:cp) never fails {
+    if (cp < 128u32) {
+        drop list_push(buf, cp =>! uint8);
+        pass NIL;
+    }
+    if (cp < 2048u32) {
+        drop list_push(buf, (192u32 | (cp >> 6u32)) =>! uint8);
+        drop list_push(buf, (128u32 | (cp & 63u32)) =>! uint8);
+        pass NIL;
+    }
+    drop list_push(buf, (224u32 | (cp >> 12u32)) =>! uint8);
+    drop list_push(buf, (128u32 | ((cp >> 6u32) & 63u32)) =>! uint8);
+    drop list_push(buf, (128u32 | (cp & 63u32)) =>! uint8);
+    pass NIL;
+};
+
+// Builds exact `target_cps` code points for family `fam` (0..5) into a freshly allocated buffer.
+//   0: alt_hebrew_latin        ("abcd \u05d0\u05d1\u05d2\u05d3 " repeated)
+//   1: brackets_63_deep        ("(" * 63 + "\u05d0" + ")" * 63 + "a" repeated)
+//   2: neutrals_2000_brackets  ("a" + ("!" * 2000 + "(\u05d0)") repeated)
+//   3: et_around_en            ("$" * 49 + "0" + "$" * 49 + "\u05d0" repeated)
+//   4: iso_emb_depth_125       ((RLI LRE LRI RLE)*35 + "\u05d0a" + (PDF PDI PDF PDI)*35 repeated)
+//   5: level_change_every_char ("a\u05d0" repeated)
+func:build_family = buffer(int64:fam, int64:target_cps) never fails {
+    List<uint8>:out = raw list_init::<uint8>(target_cps * 3i64 + 64i64);
+    int64:cps = 0i64;
+
+    if (fam == 0i64) {
+        while (cps < target_cps) decreases (target_cps - cps) {
+            int64:m = cps % 10i64;
+            if (m < 4i64) {
+                drop list_push(@out, (97i64 + m) =>! uint8);
+            } else if ((m == 4i64) || (m == 9i64)) {
+                drop list_push(@out, 32u8);
+            } else {
+                drop push_cp_list(@out, CP_ALEF + ((m - 5i64) =>! uint32));
+            }
+            cps = cps +% 1i64;
+        }
+    } else if (fam == 1i64) {
+        while (cps < target_cps) decreases (target_cps - cps) {
+            int64:m = cps % 128i64;
+            if (m < 63i64) {
+                drop list_push(@out, 40u8);
+            } else if (m == 63i64) {
+                drop push_cp_list(@out, CP_ALEF);
+            } else if (m < 127i64) {
+                drop list_push(@out, 41u8);
+            } else {
+                drop list_push(@out, 97u8);
+            }
+            cps = cps +% 1i64;
+        }
+    } else if (fam == 2i64) {
+        if (target_cps > 0i64) {
+            drop list_push(@out, 97u8);
+            cps = 1i64;
+        }
+        while (cps < target_cps) decreases (target_cps - cps) {
+            int64:m = (cps -% 1i64) % 2003i64;
+            if (m < 2000i64) {
+                drop list_push(@out, 33u8);
+            } else if (m == 2000i64) {
+                drop list_push(@out, 40u8);
+            } else if (m == 2001i64) {
+                drop push_cp_list(@out, CP_ALEF);
+            } else {
+                drop list_push(@out, 41u8);
+            }
+            cps = cps +% 1i64;
+        }
+    } else if (fam == 3i64) {
+        while (cps < target_cps) decreases (target_cps - cps) {
+            int64:m = cps % 100i64;
+            if (m == 49i64) {
+                drop list_push(@out, 48u8);
+            } else if (m == 99i64) {
+                drop push_cp_list(@out, CP_ALEF);
+            } else {
+                drop list_push(@out, 36u8);
+            }
+            cps = cps +% 1i64;
+        }
+    } else if (fam == 4i64) {
+        while ((target_cps -% cps) >= 282i64) decreases (target_cps - cps) {
+            int64:j = 0i64;
+            while (j < 35i64) decreases (35i64 - j) {
+                drop push_cp_list(@out, CP_RLI);
+                drop push_cp_list(@out, CP_LRE);
+                drop push_cp_list(@out, CP_LRI);
+                drop push_cp_list(@out, CP_RLE);
+                j = j +% 1i64;
+            }
+            drop push_cp_list(@out, CP_ALEF);
+            drop list_push(@out, 97u8);
+            j = 0i64;
+            while (j < 35i64) decreases (35i64 - j) {
+                drop push_cp_list(@out, CP_PDF);
+                drop push_cp_list(@out, CP_PDI);
+                drop push_cp_list(@out, CP_PDF);
+                drop push_cp_list(@out, CP_PDI);
+                j = j +% 1i64;
+            }
+            cps = cps +% 282i64;
+        }
+        while (cps < target_cps) decreases (target_cps - cps) {
+            drop list_push(@out, 97u8);
+            cps = cps +% 1i64;
+        }
+    } else {
+        while (cps < target_cps) decreases (target_cps - cps) {
+            if ((cps & 1i64) == 0i64) {
+                drop list_push(@out, 97u8);
+            } else {
+                drop push_cp_list(@out, CP_ALEF);
+            }
+            cps = cps +% 1i64;
+        }
+    }
+
+    buffer:b = buffer_new(out.count);
+    int64:i = 0i64;
+    while (i < out.count) decreases (out.count - i) {
+        b[i] = out[i];
+        i = i +% 1i64;
+    }
+    pass b;
+};
+
+func:median5 = int64(int64[]:a) never fails {
+    int64:i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) {
+        int64:j = i +% 1i64;
+        while (j < 5i64) decreases (5i64 - j) {
+            if (a[j] < a[i]) {
+                int64:t = a[i];
+                a[i] = a[j];
+                a[j] = t;
+            }
+            j = j +% 1i64;
+        }
+        i = i +% 1i64;
+    }
+    pass a[2i64];
+};
+
+#[derive(Copy)]
+struct:ScaleStat = {
+    int64:bytes;
+    int64:med_ns;
+    int64:retained;
+    int64:scratch;
+    int32:err;
+};
+
+// Runs 1 warm-up + 5 timed iterations of analyze_paragraph + reorder_line(0, blen),
+// checking AT-BIDI-19 (b) memory bounds on a fresh session.
+func:measure_family = ScaleStat(int64:fam, int64:target_cps) never fails {
+    buffer:buf = raw build_family(fam, target_cps);
+    int64:blen = buf.len;
+    fixed uint8[]:utf8 = buf[0i64...blen];
+
+    BidiSession:s = raw session_init(BIDI_DEFAULT_LIMITS);
+    int64:max_ret = (2i64 * blen) + (blen / 16i64) + 4096i64;
+    int64:max_scr = (24i64 * target_cps) + 4096i64;
+    int64:obs_ret = 0i64;
+    int64:obs_scr = 0i64;
+    int64[5]:times = [];
+
+    int64:r = 0i64;
+    while (r < 6i64) decreases (6i64 - r) {
+        int64:t0 = mono_now();
+        Result<ParaId>:rp = analyze_paragraph(@s, utf8, ParagraphDir.AutoLtr);
+        if (rp.is_error) {
+            pass ScaleStat{ bytes: blen, med_ns: 0i64, retained: s.retained_bytes, scratch: s.scratch_bytes, err: 50i32 };
+        }
+        ParaId:para_id = rp.value;
+        Result<LineId>:rlid = reorder_line(@s, para_id, 0i64, blen);
+        if (rlid.is_error) {
+            pass ScaleStat{ bytes: blen, med_ns: 0i64, retained: s.retained_bytes, scratch: s.scratch_bytes, err: 51i32 };
+        }
+        int64:dt = mono_now() -% t0;
+        if (s.retained_bytes > obs_ret) { obs_ret = s.retained_bytes; }
+        if (s.scratch_bytes > obs_scr) { obs_scr = s.scratch_bytes; }
+        if ((s.retained_bytes > max_ret) || (s.scratch_bytes > max_scr)) {
+            pass ScaleStat{ bytes: blen, med_ns: dt, retained: s.retained_bytes, scratch: s.scratch_bytes, err: 52i32 };
+        }
+        Result<NIL>:rrel = release_paragraph(@s, para_id);
+        if (rrel.is_error) {
+            pass ScaleStat{ bytes: blen, med_ns: dt, retained: obs_ret, scratch: obs_scr, err: 53i32 };
+        }
+        if (r > 0i64) { times[r -% 1i64] = dt; }
+        r = r +% 1i64;
+    }
+
+    int64:med = raw median5(times[0i64...5i64]);
+    pass ScaleStat{ bytes: blen, med_ns: med, retained: obs_ret, scratch: obs_scr, err: 0i32 };
+};
+
+func:family_name = string(int64:fam) pure never fails {
+    if (fam == 0i64) { pass "alt_hebrew_latin"; }
+    if (fam == 1i64) { pass "brackets_63_deep"; }
+    if (fam == 2i64) { pass "neutrals_2000_brackets"; }
+    if (fam == 3i64) { pass "et_around_en"; }
+    if (fam == 4i64) { pass "iso_emb_depth_125"; }
+    pass "level_change_every_char";
+};
+
+func:cmd_stress = int32() never fails {
+    // --- (a) & (b): 6 scaling families at 100k and 1M code points + memory bounds ---
+    int64:fam = 0i64;
+    while (fam < 6i64) decreases (6i64 - fam) {
+        ScaleStat:s100k = raw measure_family(fam, 100000i64);
+        if (s100k.err != 0i32) {
+            drop say(2i64, string_concat("AT-BIDI-19 FAIL: 100k family ", raw family_name(fam)));
+            pass s100k.err;
+        }
+        ScaleStat:s1m = raw measure_family(fam, 1000000i64);
+        if (s1m.err != 0i32) {
+            drop say(2i64, string_concat("AT-BIDI-19 FAIL: 1M family ", raw family_name(fam)));
+            pass s1m.err;
+        }
+        int64:denom = is (s100k.med_ns > 0i64) : s100k.med_ns : 1i64;
+        int64:ratio_x100 = (s1m.med_ns * 100i64) / denom;
+        string:msg = string_concat("SCALING ", raw family_name(fam));
+        msg = string_concat(msg, string_concat(" bytes_100k=", int_to_string(s100k.bytes)));
+        msg = string_concat(msg, string_concat(" med_100k_ns=", int_to_string(s100k.med_ns)));
+        msg = string_concat(msg, string_concat(" ret_100k=", int_to_string(s100k.retained)));
+        msg = string_concat(msg, string_concat(" scr_100k=", int_to_string(s100k.scratch)));
+        msg = string_concat(msg, string_concat(" bytes_1m=", int_to_string(s1m.bytes)));
+        msg = string_concat(msg, string_concat(" med_1m_ns=", int_to_string(s1m.med_ns)));
+        msg = string_concat(msg, string_concat(" ret_1m=", int_to_string(s1m.retained)));
+        msg = string_concat(msg, string_concat(" scr_1m=", int_to_string(s1m.scratch)));
+        msg = string_concat(msg, string_concat(" ratio_x100=", int_to_string(ratio_x100)));
+        drop say(1i64, msg);
+        if (s1m.med_ns > (12i64 * denom)) {
+            drop say(2i64, string_concat("AT-BIDI-19 FAIL: scaling > 12x on ", raw family_name(fam)));
+            pass 54i32;
+        }
+        fam = fam +% 1i64;
+    }
+
+    // --- (c): 64 MiB ASCII O(1) memory + 1 MiB ASCII vs 1 MiB Hebrew/Latin >= 10x ---
+    {
+        int64:len64 = 67108864i64;
+        buffer:ascii64 = buffer_new(len64);
+        int64:i = 0i64;
+        while (i < len64) decreases (len64 - i) {
+            ascii64[i] = (97i64 + (i & 15i64)) =>! uint8;
+            i = i +% 1i64;
+        }
+        BidiSession:s64 = raw session_init(BIDI_DEFAULT_LIMITS);
+        int64:t64_0 = mono_now();
+        Result<ParaId>:rp64 = analyze_paragraph(@s64, ascii64[0i64...len64], ParagraphDir.AutoLtr);
+        int64:t64_ns = mono_now() -% t64_0;
+        if (rp64.is_error) { pass 60i32; }
+        ParaId:pid64 = rp64.value;
+        if ((s64.retained_bytes != 0i64) || (s64.scratch_bytes != 0i64)) { pass 61i32; }
+        Result<uint32>:rf64 = paragraph_flags(@s64, pid64);
+        if (rf64.is_error) { pass 62i32; }
+        if ((rf64.value & PARA_PURE_LTR) == 0u32) { pass 63i32; }
+
+        int64[3]:lo_arr = [0i64, 12345i64, 67108800i64];
+        int64[3]:hi_arr = [len64, 50000000i64, len64];
+        BidiRun[2]:r1 = [];
+        int64:q = 0i64;
+        while (q < 3i64) decreases (3i64 - q) {
+            Result<LineId>:rl64 = reorder_line(@s64, pid64, lo_arr[q], hi_arr[q]);
+            if (rl64.is_error) { pass 64i32; }
+            Result<int64>:rc64 = line_run_count(@s64, rl64.value);
+            if (rc64.is_error) { pass 65i32; }
+            if (rc64.value != 1i64) { pass 66i32; }
+            Result<int64>:rr64 = line_runs(@s64, rl64.value, 0i64, r1[0i64...2i64]);
+            if (rr64.is_error) { pass 67i32; }
+            if ((rr64.value != 1i64) || (r1[0i64].byte_start != lo_arr[q]) || (r1[0i64].byte_end != hi_arr[q])
+                || (r1[0i64].level != 0u8) || (r1[0i64].dir != RunDir.Ltr)) {
+                pass 68i32;
+            }
+            if ((s64.retained_bytes != 0i64) || (s64.scratch_bytes != 0i64)) { pass 69i32; }
+            q = q +% 1i64;
+        }
+        Result<NIL>:rel64 = release_paragraph(@s64, pid64);
+        if (rel64.is_error) { pass 70i32; }
+        drop say(1i64, string_concat("PURE_LTR_64M retained=0 scratch=0 runs=1 analyze_ns=", int_to_string(t64_ns)));
+    }
+
+    {
+        int64:len1m = 1048576i64;
+        buffer:ascii1m = buffer_new(len1m);
+        int64:i = 0i64;
+        while (i < len1m) decreases (len1m - i) {
+            ascii1m[i] = (97i64 + (i & 15i64)) =>! uint8;
+            i = i +% 1i64;
+        }
+        // Build exact 1 MiB (1,048,576 bytes) of alternating Hebrew and Latin words.
+        buffer:mixed1m = buffer_new(len1m);
+        // Repeating 14-byte pattern: "abcd \u05d0\u05d1\u05d2\u05d3 " (5 + 8 + 1 = 14 bytes)
+        uint8[14]:pat = [
+            97u8, 98u8, 99u8, 100u8, 32u8,
+            215u8, 144u8, 215u8, 145u8, 215u8, 146u8, 215u8, 147u8, 32u8
+        ];
+        i = 0i64;
+        while ((i +% 14i64) <= len1m) decreases (len1m - i) {
+            int64:j = 0i64;
+            while (j < 14i64) decreases (14i64 - j) {
+                mixed1m[i +% j] = pat[j];
+                j = j +% 1i64;
+            }
+            i = i +% 14i64;
+        }
+        while (i < len1m) decreases (len1m - i) {
+            mixed1m[i] = 97u8;
+            i = i +% 1i64;
+        }
+
+        BidiSession:s_ltr = raw session_init(BIDI_DEFAULT_LIMITS);
+        BidiSession:s_mix = raw session_init(BIDI_DEFAULT_LIMITS);
+        int64[5]:t_ltr = [];
+        int64[5]:t_mix = [];
+
+        int64:r = 0i64;
+        while (r < 6i64) decreases (6i64 - r) {
+            int64:t0 = mono_now();
+            Result<ParaId>:rp = analyze_paragraph(@s_ltr, ascii1m[0i64...len1m], ParagraphDir.AutoLtr);
+            if (rp.is_error) { pass 71i32; }
+            Result<LineId>:rl = reorder_line(@s_ltr, rp.value, 0i64, len1m);
+            if (rl.is_error) { pass 72i32; }
+            int64:dt = mono_now() -% t0;
+            Result<NIL>:rrel = release_paragraph(@s_ltr, rp.value);
+            if (rrel.is_error) { pass 73i32; }
+            if (r > 0i64) { t_ltr[r -% 1i64] = dt; }
+            r = r +% 1i64;
+        }
+
+        r = 0i64;
+        while (r < 6i64) decreases (6i64 - r) {
+            int64:t0 = mono_now();
+            Result<ParaId>:rp = analyze_paragraph(@s_mix, mixed1m[0i64...len1m], ParagraphDir.AutoLtr);
+            if (rp.is_error) { pass 74i32; }
+            Result<LineId>:rl = reorder_line(@s_mix, rp.value, 0i64, len1m);
+            if (rl.is_error) { pass 75i32; }
+            int64:dt = mono_now() -% t0;
+            Result<NIL>:rrel = release_paragraph(@s_mix, rp.value);
+            if (rrel.is_error) { pass 76i32; }
+            if (r > 0i64) { t_mix[r -% 1i64] = dt; }
+            r = r +% 1i64;
+        }
+
+        int64:med_ltr = raw median5(t_ltr[0i64...5i64]);
+        int64:med_mix = raw median5(t_mix[0i64...5i64]);
+        int64:den = is (med_ltr > 0i64) : med_ltr : 1i64;
+        int64:speedup_x100 = (med_mix * 100i64) / den;
+        drop say(1i64, string_concat(
+            string_concat("PURE_LTR_1M ltr_ns=", int_to_string(med_ltr)),
+            string_concat(
+                string_concat(" full_ns=", int_to_string(med_mix)),
+                string_concat(" speedup_x100=", int_to_string(speedup_x100))
+            )
+        ));
+        if (med_mix < (10i64 * den)) {
+            drop say(2i64, "AT-BIDI-19 FAIL: pure-LTR 1 MiB speedup < 10x");
+            pass 77i32;
+        }
+    }
+
+    // --- (d): max_para_bytes + 1 with one Hebrew letter -> BidiParaTooLong, counters unchanged ---
+    {
+        BidiSession:s = raw session_init(BIDI_DEFAULT_LIMITS);
+        // Open one small live mixed paragraph so non-zero counters are verified unchanged too.
+        uint8[4]:seed = [97u8, 215u8, 144u8, 98u8];
+        Result<ParaId>:rp0 = analyze_paragraph(@s, seed[0i64...4i64], ParagraphDir.AutoLtr);
+        if (rp0.is_error) { pass 80i32; }
+        int64:ret0 = s.retained_bytes;
+        int64:scr0 = s.scratch_bytes;
+        int64:live0 = s.live;
+
+        int64:over_len = BIDI_DEFAULT_LIMITS.max_para_bytes +% 1i64;
+        buffer:over = buffer_new(over_len);
+        int64:i = 0i64;
+        while (i < over_len) decreases (over_len - i) {
+            over[i] = 97u8;
+            i = i +% 1i64;
+        }
+        over[over_len -% 4i64] = 215u8;
+        over[over_len -% 3i64] = 144u8;
+
+        Result<ParaId>:rov = analyze_paragraph(@s, over[0i64...over_len], ParagraphDir.AutoLtr);
+        if (!rov.is_error) { pass 81i32; }
+        if ((raw err_code(rov.err)) != 1i32) { pass 82i32; }
+        if ((s.retained_bytes != ret0) || (s.scratch_bytes != scr0) || (s.live != live0)) { pass 83i32; }
+
+        Result<NIL>:rel0 = release_paragraph(@s, rp0.value);
+        if (rel0.is_error) { pass 84i32; }
+        drop say(1i64, string_concat("OVER_LIMIT bytes=", int_to_string(over_len)));
+    }
+
+    // --- (e): stale ParaId, superseded LineId, and 10,000 analyze+release steady-state HWM ---
+    {
+        BidiSession:s = raw session_init(BIDI_DEFAULT_LIMITS);
+        buffer:sample = buffer_new(210i64);
+        uint8[14]:pat = [
+            97u8, 98u8, 99u8, 100u8, 32u8,
+            215u8, 144u8, 215u8, 145u8, 215u8, 146u8, 215u8, 147u8, 32u8
+        ];
+        int64:i = 0i64;
+        while (i < 210i64) decreases (210i64 - i) {
+            sample[i] = pat[i % 14i64];
+            i = i +% 1i64;
+        }
+        fixed uint8[]:sv = sample[0i64...210i64];
+
+        // Stale LineId & ParaId checks
+        Result<ParaId>:rp1 = analyze_paragraph(@s, sv, ParagraphDir.AutoLtr);
+        if (rp1.is_error) { pass 85i32; }
+        ParaId:pid1 = rp1.value;
+        Result<LineId>:rl1 = reorder_line(@s, pid1, 0i64, 210i64);
+        if (rl1.is_error) { pass 86i32; }
+        LineId:lid1 = rl1.value;
+        Result<LineId>:rl2 = reorder_line(@s, pid1, 0i64, 140i64);
+        if (rl2.is_error) { pass 87i32; }
+        LineId:lid2 = rl2.value;
+
+        // lid1 was superseded by lid2 -> BidiStaleHandle (code 3)
+        Result<int64>:chk_l1 = line_run_count(@s, lid1);
+        if (!chk_l1.is_error) { pass 88i32; }
+        if ((raw err_code(chk_l1.err)) != 3i32) { pass 88i32; }
+
+        // Release pid1 -> both pid1 and lid2 must fail with BidiStaleHandle
+        Result<NIL>:rrel1 = release_paragraph(@s, pid1);
+        if (rrel1.is_error) { pass 89i32; }
+        Result<int64>:chk_l2 = line_run_count(@s, lid2);
+        if (!chk_l2.is_error) { pass 90i32; }
+        if ((raw err_code(chk_l2.err)) != 3i32) { pass 90i32; }
+        Result<uint8>:chk_p1 = paragraph_level(@s, pid1);
+        if (!chk_p1.is_error) { pass 91i32; }
+        if ((raw err_code(chk_p1.err)) != 3i32) { pass 91i32; }
+
+        // Reuse the freed slot with a new paragraph: old pid1 must remain stale.
+        Result<ParaId>:rp2 = analyze_paragraph(@s, sv, ParagraphDir.AutoLtr);
+        if (rp2.is_error) { pass 92i32; }
+        Result<uint32>:chk_p1b = paragraph_flags(@s, pid1);
+        if (!chk_p1b.is_error) { pass 93i32; }
+        if ((raw err_code(chk_p1b.err)) != 3i32) { pass 93i32; }
+        Result<NIL>:rrel2 = release_paragraph(@s, rp2.value);
+        if (rrel2.is_error) { pass 94i32; }
+
+        // 10,000 rounds of analyze + reorder + release on a fresh session -> constant HWM!
+        BidiSession:s10k = raw session_init(BIDI_DEFAULT_LIMITS);
+        int64:hwm_scr = 0i64;
+        int64:hwm_ret = 0i64;
+        int64:round = 0i64;
+        while (round < 10000i64) decreases (10000i64 - round) {
+            Result<ParaId>:rp = analyze_paragraph(@s10k, sv, ParagraphDir.AutoLtr);
+            if (rp.is_error) { pass 95i32; }
+            Result<LineId>:rl = reorder_line(@s10k, rp.value, 0i64, 210i64);
+            if (rl.is_error) { pass 96i32; }
+            if (round == 0i64) {
+                hwm_scr = s10k.scratch_bytes;
+                hwm_ret = s10k.retained_bytes;
+                if ((hwm_scr <= 0i64) || (hwm_ret <= 0i64)) { pass 97i32; }
+            } else {
+                if ((s10k.scratch_bytes != hwm_scr) || (s10k.retained_bytes != hwm_ret)) { pass 98i32; }
+            }
+            Result<NIL>:rrel = release_paragraph(@s10k, rp.value);
+            if (rrel.is_error) { pass 99i32; }
+            round = round +% 1i64;
+        }
+        drop say(1i64, string_concat(
+            string_concat("LIFECYCLE stale_para=ok stale_line=ok rounds=10000 scratch_hwm=", int_to_string(hwm_scr)),
+            string_concat(" retained_hwm=", int_to_string(hwm_ret))
+        ));
+    }
+
+    drop say(1i64, "AT-BIDI-19 PASS: all 6 scaling families, memory bounds, 64 MiB pure-LTR, over-limit refusal, and 10,000-round lifecycle passed");
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) {
+        drop say(2i64, "usage: bidi_conformance_runner biditest|chartest|diff|stress ...");
+        exit 2i32;
+    }
+    string:cmd = raw arg_str(argv, 1i64);
+    if (string_equals(cmd, "biditest") && (argv.len == 3i64)) {
+        exit (raw cmd_biditest(argv[2i64]));
+    }
+    if (string_equals(cmd, "chartest") && (argv.len == 3i64)) {
+        exit (raw cmd_chartest(argv[2i64]));
+    }
+    if (string_equals(cmd, "diff") && (argv.len == 4i64)) {
+        exit (raw cmd_diff(argv[2i64], argv[3i64]));
+    }
+    if (string_equals(cmd, "stress") && (argv.len == 2i64)) {
+        exit (raw cmd_stress());
+    }
+    drop say(2i64, "usage: bidi_conformance_runner biditest|chartest|diff|stress ...");
+    exit 2i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (BidiParaTooLong)   { exit 81i32; },
+        (BidiNoSlot)        { exit 82i32; },
+        (BidiStaleHandle)   { exit 83i32; },
+        (BidiBadRange)      { exit 84i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

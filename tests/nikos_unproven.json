@@ -70,5 +70,11 @@
       "interval"
     ],
     "unproven": {}
+  },
+  "wp17_api": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
   }
 }

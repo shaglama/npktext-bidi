@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/ci.sh — npktext-bidi full gate driver.
-# Runs the Phase-0 seed, plan checker, every landed WP suite (AT-BIDI-01..15) and the NIKOS gate.
+# Runs the Phase-0 seed, plan checker, every landed WP suite (AT-BIDI-01..19) and the NIKOS gate.
 # NIKOS is required locally; set NPKTEXT_BIDI_ALLOW_NO_NIKOS=1 on hosted runners where IKOS/NIKOS
 # is not installed (all -O0/-O2 functional, conformance, scaling and IR float/recursion gates still run).
 set -euo pipefail
@@ -24,7 +24,7 @@ run_step() {
     "$@"
 }
 
-TOTAL=18
+TOTAL=19
 if (( has_nikos )); then
     run_step 1 "$TOTAL" "Phase-0 seed (AT-BIDI-01, AT-BIDI-03)" bash scripts/verify_seed.sh --require-nikos
 else
@@ -46,11 +46,12 @@ run_step 14 "$TOTAL" "WP-12 line_runs & L4 mirrors (AT-BIDI-13)" python3 -B test
 run_step 15 "$TOTAL" "WP-13 split caret & visual step (AT-BIDI-14 a,b)" python3 -B tests/wp13_caret/wp13_caret.py
 run_step 16 "$TOTAL" "WP-14 hit-test & selection spans (AT-BIDI-14 c,d)" python3 -B tests/wp14_selection/wp14_selection.py
 run_step 17 "$TOTAL" "WP-15+16 Trojan Source & HL4 code mode (AT-BIDI-15)" python3 -B tests/trojan_source_suite.py
+run_step 18 "$TOTAL" "WP-17 Unicode 18.0.0 861,948 conformance, 50k diff & scaling (AT-BIDI-16..19)" python3 -B tests/verify_ucd_conformance.py
 
 if (( has_nikos )); then
-    run_step 18 "$TOTAL" "NIKOS gate controls (53 faults + all programs)" python3 -B tests/nikos_gate.py
+    run_step 19 "$TOTAL" "NIKOS gate controls (53 faults + all programs)" python3 -B tests/nikos_gate.py
     echo "[ci] $TOTAL/$TOTAL GATES GREEN"
 else
-    echo "=== [18/$TOTAL] NIKOS gate controls: SKIPPED (NPKTEXT_BIDI_ALLOW_NO_NIKOS=1) ==="
-    echo "[ci] 17/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
+    echo "=== [19/$TOTAL] NIKOS gate controls: SKIPPED (NPKTEXT_BIDI_ALLOW_NO_NIKOS=1) ==="
+    echo "[ci] 18/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
 fi

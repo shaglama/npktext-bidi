@@ -1,0 +1,39 @@
+mod:npktext_bidi_api;
+
+// Unified public facade for npktext-bidi (WP-17, Stage 3).
+// Re-exports the complete public contract surface of section 3.3 of the blueprint:
+//   PORT-BIDI-01  handles, types, errors, limits, BidiSession, session_init, session_trim
+//   PORT-BIDI-03  lookup_bidi_props, lookup_bidi_class, lookup_mirror_cp
+//   PORT-BIDI-07  next_paragraph_break, analyze_paragraph, release_paragraph,
+//                 paragraph_level, paragraph_flags, paragraph_level_runs,
+//                 reorder_line, line_run_count, line_runs,
+//                 MirrorItem, MirrorIter, mirror_iter_init, mirror_iter_next, line_run_mirrors
+//   PORT-BIDI-08  caret_edges, caret_from_hit, caret_step_visual, selection_spans
+//   PORT-BIDI-09  analyze_code_line, audit_trojan_source
+// Internal passes (PORT-BIDI-02 and PORT-BIDI-04..06) are intentionally not re-exported.
+
+pub use "../contracts/handles.npk".*;
+pub use "../contracts/bidi_types.npk".*;
+pub use "../contracts/errors.npk".*;
+pub use "../session/bidi_session.npk".{
+    BidiSession, session_init, session_trim
+};
+pub use "../ucd/ucd_lookup.npk".{
+    lookup_bidi_props, lookup_bidi_class, lookup_mirror_cp
+};
+pub use "../core/paragraph_p1_p3.npk".{
+    next_paragraph_break
+};
+pub use "../core/implicit_i1_i2.npk".{
+    analyze_paragraph, release_paragraph, paragraph_level, paragraph_flags, paragraph_level_runs
+};
+pub use "../layout/reorder_l1_l4.npk".{
+    reorder_line, line_run_count, line_runs,
+    MirrorItem, MirrorIter, mirror_iter_init, mirror_iter_next, line_run_mirrors
+};
+pub use "../layout/caret_selection.npk".{
+    caret_edges, caret_from_hit, caret_step_visual, selection_spans
+};
+pub use "../security/trojan_hl4.npk".{
+    analyze_code_line, audit_trojan_source
+};

@@ -1,0 +1,269 @@
+// WP-17 (Stage 3, AT-BIDI-18): Public facade consumer & NIKOS proof harnesses importing
+// ONLY `src/api/npktext_bidi_api.npk` (every public function of PORT-BIDI-01, 03, 07, 08, 09).
+mod:wp17_api;
+
+use "../../src/api/npktext_bidi_api.npk".*;
+
+// NIKOS forgets the values while runtime keeps them: no square leaves 3 mod 7.
+func:veil_bytes = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((i * i) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
+    int64:v = n;
+    int64:i = lo;
+    while (i <= hi) decreases (hi - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:facade_pipeline_steps = int32(
+    BidiSession->:s, fixed uint8[]:utf8, int64:lo, int64:hi, fixed int64[]:stops
+) never fails {
+    Result<ParaId>:rp = analyze_paragraph(s, utf8, ParagraphDir.AutoRtl);
+    if (rp.is_error) { pass 1i32; }
+    // Restore post-fallible buffer and scratch sizes for NIKOS interval domain.
+    if ((s.paras.count != 1i64) || (s.paras[0i64].levels.len != 64i64) || (s.paras[0i64].classes.len != 64i64)
+        || (s.scratch.chars.count != 64i64) || (s.scratch.link.count != 64i64)
+        || (s.scratch.order.count != 64i64) || (s.scratch.pair.count != 64i64)
+        || (s.scratch.strong_l.count != 64i64) || (s.scratch.strong_r.count != 64i64)) {
+        pass 2i32;
+    }
+    ParaId:para_id = rp.value;
+
+    Result<uint8>:rlv = paragraph_level(s, para_id);
+    if (rlv.is_error) { pass 3i32; }
+    if (rlv.value > 1u8) { pass 4i32; }
+
+    Result<uint32>:rfl = paragraph_flags(s, para_id);
+    if (rfl.is_error) { pass 5i32; }
+    if ((rfl.value & PARA_HAS_RTL) == 0u32) { pass 6i32; }
+
+    BidiRun[8]:pruns = [];
+    Result<int64>:rpr = paragraph_level_runs(s, para_id, lo, hi, pruns[0i64...8i64]);
+    if (rpr.is_error) { pass 7i32; }
+    if (rpr.value <= 0i64) { pass 8i32; }
+
+    Result<LineId>:rlid = reorder_line(s, para_id, lo, hi);
+    if (rlid.is_error) { pass 9i32; }
+    LineId:lid = rlid.value;
+
+    Result<int64>:rcnt = line_run_count(s, lid);
+    if (rcnt.is_error) { pass 10i32; }
+    if (rcnt.value <= 0i64) { pass 11i32; }
+
+    BidiRun[8]:lruns = [];
+    Result<int64>:rlr = line_runs(s, lid, 0i64, lruns[0i64...8i64]);
+    if (rlr.is_error) { pass 12i32; }
+    if (rlr.value <= 0i64) { pass 13i32; }
+
+    MirrorItem[4]:mirs = [];
+    Result<int64>:rmir = line_run_mirrors(s, lid, 0i64, utf8, lruns[0i64].byte_start, mirs[0i64...4i64]);
+    if (rmir.is_error) { pass 14i32; }
+    if (rmir.value < 0i64) { pass 15i32; }
+
+    MirrorIter:mit = raw mirror_iter_init(lruns[0i64], utf8.len);
+    MirrorItem:mi = MirrorItem{ byte_start: 0i64, byte_end: 0i64, orig_cp: 0u32, mirrored_cp: 0u32, has_cp_mirror: false };
+    discard(raw mirror_iter_next(@mit, utf8, @mi));
+
+    Result<CaretVisual>:rcv = caret_edges(s, lid, lo);
+    if (rcv.is_error) { pass 16i32; }
+    if (rcv.value.primary.byte_off < 0i64) { pass 17i32; }
+
+    Result<CaretPos>:rcp = caret_from_hit(s, lid, stops[0i64], stops[1i64], true);
+    if (rcp.is_error) { pass 18i32; }
+
+    Result<CaretPos>:rcs = caret_step_visual(s, lid, rcp.value, true, stops);
+    if (rcs.is_error) { pass 19i32; }
+
+    SelSpan[8]:ssp = [];
+    Result<int64>:rss = selection_spans(s, lid, stops[0i64], stops[stops.len - 1i64], 0i64, ssp[0i64...8i64]);
+    if (rss.is_error) { pass 20i32; }
+    if (rss.value <= 0i64) { pass 21i32; }
+
+    Result<NIL>:rrel = release_paragraph(s, para_id);
+    if (rrel.is_error) { pass 22i32; }
+    drop session_trim(s, 0i64);
+    pass 0i32;
+};
+
+// Harness 1: proves PORT-BIDI-01, 03, 07, 08, and audit_trojan_source via npktext_bidi_api.
+pub func:nikos_proof_harness = int32() never fails {
+    // PORT-BIDI-03 UCD lookup checks
+    uint32:cp = (raw veil_range(40i64, 0i64, 1114111i64)) =>! uint32;
+    uint8:props = raw lookup_bidi_props(cp);
+    BidiClass:cls = raw lookup_bidi_class(cp);
+    uint32:mir = raw lookup_mirror_cp(cp);
+    if ((props == 0u8) && (cls == BidiClass.R)) { pass 30i32; }
+    if (mir > 1114111u32) { pass 31i32; }
+
+    // PORT-BIDI-07 P1 break + PORT-BIDI-09 stateless Trojan Source audit
+    buffer:buf = buffer_new(8i64);
+    // "\u05d0(a)\u05d1 " (8 bytes: 2+1+1+1+2+1)
+    buf[0i64] = 215u8; buf[1i64] = 144u8;  // U+05D0 Hebrew Alef
+    buf[2i64] = 40u8;                       // '('
+    buf[3i64] = 97u8;                       // 'a'
+    buf[4i64] = 41u8;                       // ')'
+    buf[5i64] = 215u8; buf[6i64] = 145u8;  // U+05D1 Hebrew Bet
+    buf[7i64] = 32u8;                       // ' '
+    drop veil_bytes(buf[0i64...8i64]);
+
+    Result<int64>:rbrk = next_paragraph_break(buf[0i64...8i64], 0i64);
+    if (rbrk.is_error) { pass 32i32; }
+    if (rbrk.value < 0i64) { pass 33i32; }
+
+    SyntaxSpan[1]:sp = [SyntaxSpan{ byte_lo: 0i64, byte_hi: 8i64, kind: SyntaxKind.CommentContent }];
+    SpoofDiag[4]:diags = [];
+    Result<int64>:raud = audit_trojan_source(buf[0i64...8i64], sp[0i64...1i64], 0i64, diags[0i64...4i64]);
+    if (raud.is_error) { pass 34i32; }
+    if (raud.value < 0i64) { pass 35i32; }
+
+    BidiLimits:lim = BidiLimits{
+        max_para_bytes: 128i64,
+        max_scratch_bytes: 4096i64,
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s = raw session_init(lim);
+    int64[7]:stops = [0i64, 2i64, 3i64, 4i64, 5i64, 7i64, 8i64];
+    int32:rc = raw facade_pipeline_steps(@s, buf[0i64...8i64], 0i64, 8i64, stops[0i64...7i64]);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+func:code_mode_steps = int32(
+    BidiSession->:s, fixed uint8[]:utf8, fixed SyntaxSpan[]:spans
+) never fails {
+    Result<ParaId>:rp = analyze_code_line(s, utf8, spans);
+    if (rp.is_error) { pass 1i32; }
+    ParaId:para_id = rp.value;
+
+    Result<uint8>:rlv = paragraph_level(s, para_id);
+    if (rlv.is_error) { pass 2i32; }
+    if (rlv.value != 0u8) { pass 3i32; }
+
+    Result<uint32>:rfl = paragraph_flags(s, para_id);
+    if (rfl.is_error) { pass 4i32; }
+    if ((rfl.value & PARA_CODE_MODE) == 0u32) { pass 5i32; }
+
+    Result<NIL>:rel = release_paragraph(s, para_id);
+    if (rel.is_error) { pass 6i32; }
+    drop session_trim(s, 0i64);
+    pass 0i32;
+};
+
+// Harness 2: proves analyze_code_line via npktext_bidi_api on veiled code bytes.
+pub func:nikos_code_api = int32() never fails {
+    BidiLimits:lim = BidiLimits{
+        max_para_bytes: 128i64,
+        max_scratch_bytes: 4096i64,
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s = raw session_init(lim);
+    buffer:buf = buffer_new(10i64);
+    // "x=\u05d0//\u05d1" (1+1+2+2+2+2 = 10 bytes: "x = \u05d0 // \u05d1")
+    buf[0i64] = 120u8; buf[1i64] = 61u8;
+    buf[2i64] = 215u8; buf[3i64] = 144u8;
+    buf[4i64] = 47u8;  buf[5i64] = 47u8;
+    buf[6i64] = 215u8; buf[7i64] = 145u8;
+    buf[8i64] = 32u8;  buf[9i64] = 97u8;
+    drop veil_bytes(buf[0i64...10i64]);
+
+    SyntaxSpan[2]:spans = [
+        SyntaxSpan{ byte_lo: 0i64, byte_hi: 1i64, kind: SyntaxKind.Identifier },
+        SyntaxSpan{ byte_lo: 6i64, byte_hi: 10i64, kind: SyntaxKind.CommentContent }
+    ];
+    int64:sc = raw veil_range(2i64, 0i64, 2i64);
+    int32:rc = raw code_mode_steps(@s, buf[0i64...10i64], spans[0i64...sc]);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+func:test_facade_smoke = int32() never fails {
+    if (UAX9_MAX_DEPTH != 125i64) { pass 40i32; }
+    if ((NO_PARA.i != 0i64) || (NO_LINE.i != 0i64)) { pass 41i32; }
+    if (BIDI_DEFAULT_LIMITS.max_para_bytes != 4194304i64) { pass 42i32; }
+    if (BIDI_DEFAULT_LIMITS.max_scratch_bytes != 134217728i64) { pass 43i32; }
+    if (BIDI_DEFAULT_LIMITS.max_live_paragraphs != 65536i64) { pass 44i32; }
+    if ((raw lookup_mirror_cp(40u32)) != 41u32) { pass 45i32; }
+    if ((raw lookup_bidi_class(1488u32)) != BidiClass.R) { pass 46i32; }
+
+    BidiSession:s = raw session_init(BIDI_DEFAULT_LIMITS);
+    buffer:txt = buffer_new(11i64);
+    // "hi \u05d0(\u05d1)!" -> 3 + 2 + 1 + 2 + 1 + 1 + 1? Wait: "hi " (3), Alef (2), '(' (1), Bet (2), ')' (1), '!' (1), 'a' (1) = 11
+    txt[0i64] = 104u8; txt[1i64] = 105u8; txt[2i64] = 32u8;
+    txt[3i64] = 215u8; txt[4i64] = 144u8;
+    txt[5i64] = 40u8;
+    txt[6i64] = 215u8; txt[7i64] = 145u8;
+    txt[8i64] = 41u8;
+    txt[9i64] = 33u8;
+    txt[10i64] = 97u8;
+
+    Result<ParaId>:rp = analyze_paragraph(@s, txt[0i64...11i64], ParagraphDir.AutoLtr);
+    if (rp.is_error) { pass 47i32; }
+    Result<uint8>:rlv = paragraph_level(@s, rp.value);
+    if (rlv.is_error) { pass 48i32; }
+    if (rlv.value != 0u8) { pass 49i32; }
+    Result<LineId>:rl = reorder_line(@s, rp.value, 0i64, 11i64);
+    if (rl.is_error) { pass 50i32; }
+    Result<int64>:rc = line_run_count(@s, rl.value);
+    if (rc.is_error) { pass 51i32; }
+    if (rc.value != 3i64) { pass 52i32; }
+    BidiRun[4]:runs = [];
+    Result<int64>:rr = line_runs(@s, rl.value, 0i64, runs[0i64...4i64]);
+    if (rr.is_error) { pass 53i32; }
+    if (rr.value != 3i64) { pass 54i32; }
+    // Run 1 is RTL "\u05d0(\u05d1)" with RUN_HAS_MIRRORED
+    if ((runs[1i64].dir != RunDir.Rtl) || ((runs[1i64].flags & RUN_HAS_MIRRORED) == 0u8)) { pass 55i32; }
+    MirrorItem[4]:ms = [];
+    Result<int64>:rm = line_run_mirrors(@s, rl.value, 1i64, txt[0i64...11i64], runs[1i64].byte_start, ms[0i64...4i64]);
+    if (rm.is_error) { pass 56i32; }
+    if ((rm.value != 2i64) || (ms[0i64].orig_cp != 40u32) || (ms[0i64].mirrored_cp != 41u32)
+        || (ms[1i64].orig_cp != 41u32) || (ms[1i64].mirrored_cp != 40u32)) { pass 57i32; }
+    Result<NIL>:rrel = release_paragraph(@s, rp.value);
+    if (rrel.is_error) { pass 58i32; }
+    drop session_trim(@s, 0i64);
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    int32:r1 = raw nikos_proof_harness();
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = raw nikos_code_api();
+    if (r2 != 0i32) { exit (100i32 + r2); }
+    int32:r3 = raw test_facade_smoke();
+    if (r3 != 0i32) { exit r3; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (BidiParaTooLong)   { exit 81i32; },
+        (BidiNoSlot)        { exit 82i32; },
+        (BidiStaleHandle)   { exit 83i32; },
+        (BidiBadRange)      { exit 84i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

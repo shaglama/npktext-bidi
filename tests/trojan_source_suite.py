@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
-"""WP-15 / AT-BIDI-15 (Part 1: audit_trojan_source):
-1. Runs reproducers for all three published CVE-2021-42574 Trojan Source techniques
-   (commenting-out, early-return, stretched-string) in Nitpick, C, and Python syntax
-   (both RLO/LRO and pure-isolate RLI/LRI/PDI variants, with and without lexer spans):
-   verifies 100% detection and that every SpoofDiag byte_off points at a bidi control
-   code point at -O0 and -O2.
-2. Runs 200 benign lines of Hebrew and Arabic comments and string literals (with no
-   controls or with isolates balanced inside one literal) and verifies 0 findings.
-3. Tests mixed-direction identifiers (SPOOF_MIXED_DIR_IDENTIFIER) vs pure LTR/RTL
-   identifiers, pagination via from_byte with out_cap=1,2,3,64, and BidiBadRange checks.
-4. Proves the NIKOS harness SAFE with 100% reachability across src/security/trojan_hl4.npk,
-   zero floating point, zero recursion, and zero indirect calls.
-
-WP-16 extends this suite with Part 2 (`analyze_code_line` HL4 span ordering).
+"""WP-15 & WP-16 / AT-BIDI-15 (PORT-BIDI-09: audit_trojan_source & analyze_code_line):
+Part 1 (WP-15, audit_trojan_source):
+  1. Runs reproducers for all three published CVE-2021-42574 Trojan Source techniques
+     (commenting-out, early-return, stretched-string) in Nitpick, C, and Python syntax
+     (both RLO/LRO and pure-isolate RLI/LRI/PDI variants, with and without lexer spans):
+     verifies 100% detection and that every SpoofDiag byte_off points at a bidi control
+     code point at -O0 and -O2.
+  2. Runs 200 benign lines of Hebrew and Arabic comments and string literals (with no
+     controls or with isolates balanced inside one literal) and verifies 0 findings.
+  3. Tests mixed-direction identifiers (SPOOF_MIXED_DIR_IDENTIFIER) vs pure LTR/RTL
+     identifiers, pagination via from_byte with out_cap=1,2,3,64, and BidiBadRange checks.
+Part 2 (WP-16, analyze_code_line HL4 structured-code mode):
+  4. Runs analyze_code_line + reorder_line + line_runs at -O0 and -O2 across all 12 CVE
+     reproducers, all 200 benign Hebrew/Arabic code lines, plus adversarial HL4 cases
+     (string holding a stray PDI/PDF, two adjacent RTL tokens, HL4 StringContent/CommentContent
+     P2/P3 vs Identifier/Other level-0 base direction, empty spans, wrapped sub-line slices,
+     and pure-LTR O(1) lines): verifies every span appears in strictly ascending logical
+     order from left to right, every byte is covered once, and each segment's internal
+     visual order matches uax9_reference.py independently.
+  5. Proves all NIKOS harnesses (wp15_trojan + wp16_hl4) SAFE with 100% reachability across
+     EVERY function in src/security/trojan_hl4.npk, zero floating point, zero recursion,
+     and zero indirect calls.
 """
 
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -27,12 +36,44 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "tests/wp15_trojan/wp15_trojan.npk"
+SOURCE_WP15 = ROOT / "tests/wp15_trojan/wp15_trojan.npk"
+SOURCE_WP16 = ROOT / "tests/wp16_hl4/wp16_hl4.npk"
+HARNESSES_WP16 = re.findall(r"^pub func:(nikos_\w+)", SOURCE_WP16.read_text(), re.M)
+
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import gen_ucd_bidi_tables as gen  # noqa: E402
+import uax9_reference as ref  # noqa: E402
 
 ACCESS = re.compile(r"(?:^ *|= )(?:load|store|[su]div|[su]rem) |@llvm\.mem")
 FLOAT = re.compile(r"\b(?:half|bfloat|float|double|fp128|x86_fp80|ppc_fp128|f(?:add|sub|mul|div|rem|neg|cmp)|fp(?:to[su]i|ext|trunc)|[su]itofp)\b")
 FUNCTION = re.compile(r'^define [^@\n]*@(?:"([^"\n]+)"|([\w.$]+))\((.*?)^\}$', re.M | re.S)
 NAME = re.compile(r'@(?:"([^"\n]+)"|([\w.$]+))')
+
+WP15_FUNCS = {
+    "npk.trojan_hl4.is_utf8_boundary",
+    "npk.trojan_hl4.validate_syntax_spans",
+    "npk.trojan_hl4.validate_audit_args",
+    "npk.trojan_hl4.is_line_break_cp",
+    "npk.trojan_hl4.next_line_end",
+    "npk.trojan_hl4.diag_less",
+    "npk.trojan_hl4.insert_diag",
+    "npk.trojan_hl4.emit_if_ge",
+    "npk.trojan_hl4.audit_scope",
+    "npk.trojan_hl4.audit_region",
+    "npk.trojan_hl4.audit_trojan_source_validated",
+    "npk.trojan_hl4.audit_trojan_source",
+}
+WP16_FUNCS = {
+    "npk.trojan_hl4.span_base_dir",
+    "npk.trojan_hl4.max_code_span_chars",
+    "npk.trojan_hl4.store_pure_ltr_code_segment",
+    "npk.trojan_hl4.ident_mixed_dir_flag",
+    "npk.trojan_hl4.analyze_code_segment",
+    "npk.trojan_hl4.analyze_code_line_body",
+    "npk.trojan_hl4.analyze_code_line",
+}
 
 # SyntaxKind enum values matching src/contracts/bidi_types.npk
 K_OTHER = 0
@@ -41,12 +82,23 @@ K_PUNCT = 2
 K_STRING = 3
 K_COMMENT = 4
 
-# SPOOF_* bitflags matching src/contracts/bidi_types.npk
+# PARA_* & SPOOF_* bitflags matching src/contracts/bidi_types.npk
+PARA_PURE_LTR = 1
+PARA_HAS_RTL = 2
+PARA_HAS_CONTROLS = 4
+PARA_CODE_MODE = 8
 SPOOF_UNCLOSED_OVERRIDE = 256
 SPOOF_UNCLOSED_ISOLATE = 512
 SPOOF_STRAY_POP = 1024
 SPOOF_EXPLICIT_OVERRIDE = 2048
 SPOOF_MIXED_DIR_IDENTIFIER = 4096
+ALL_SPOOF_BITS = (
+    SPOOF_UNCLOSED_OVERRIDE
+    | SPOOF_UNCLOSED_ISOLATE
+    | SPOOF_STRAY_POP
+    | SPOOF_EXPLICIT_OVERRIDE
+    | SPOOF_MIXED_DIR_IDENTIFIER
+)
 
 # Bidi control code points (LRE..RLO, PDF, LRI..PDI)
 LRE = "\u202A"
@@ -431,32 +483,364 @@ def accesses(body: str, lines: dict[str, int]) -> tuple[str, dict[int, int]]:
     return hashlib.sha256("\n".join(plain).encode()).hexdigest(), found
 
 
-def check_ir_and_reachability(ll_path: Path, keep: Path) -> tuple[int, int]:
-    ir = ll_path.read_text()
-    funcs = {m[1] or m[2]: m[3] for m in FUNCTION.finditer(ir)}
-    t_funcs = {k: v for k, v in funcs.items() if k.startswith("npk.trojan_hl4.")}
-    assert len(t_funcs) == 12, f"unexpected trojan_hl4 functions: {sorted(t_funcs)}"
-    for name, body in t_funcs.items():
-        for line in body.split("\n"):
-            assert not FLOAT.search(line), f"floating point in {name}: {line.strip()}"
-            assert not re.search(r"\b(?:call|invoke)\b[^@(]*%[\w.]+\(", line), f"indirect call in {name}: {line.strip()}"
-    graph = {n: {a or b for a, b in NAME.findall(body)} & funcs.keys() for n, body in funcs.items()}
-    for name in t_funcs:
-        seen_fn, todo = set(), list(graph[name])
-        while todo:
-            cur = todo.pop()
-            if cur not in seen_fn:
-                seen_fn.add(cur)
-                todo += graph[cur]
-        assert name not in seen_fn, f"recursion in {name}"
+def utf8_char_ranges(utf8: bytes) -> list[tuple[int, int, int]]:
+    text = utf8.decode("utf-8", "replace")
+    out: list[tuple[int, int, int]] = []
+    off = 0
+    for ch in text:
+        cp = ord(ch)
+        step = len(ch.encode("utf-8")) if ch != "\uFFFD" else ref._fffd_len(utf8, off)
+        out.append((off, off + step, cp))
+        off += step
+    assert off == len(utf8)
+    return out
+
+
+def partition_code_segments(
+    blen: int, spans: list[tuple[int, int, int]]
+) -> list[tuple[int, int, int]]:
+    """Partition [0, blen) into non-empty (lo, hi, kind) segments with gaps as K_OTHER."""
+    segs: list[tuple[int, int, int]] = []
+    cursor = 0
+    for lo, hi, kind in spans:
+        if lo > cursor:
+            segs.append((cursor, lo, K_OTHER))
+        if hi > lo:
+            segs.append((lo, hi, kind))
+        cursor = hi
+    if cursor < blen:
+        segs.append((cursor, blen, K_OTHER))
+    return segs
+
+
+def run_code_batch(
+    exe: Path,
+    work: Path,
+    tag: str,
+    jobs: list[tuple[bytes, int, int, list[tuple[int, int, int]]]],
+) -> list[tuple[bool, int, int, list[tuple[int, int, int, int, int]]]]:
+    """Run wp16_hl4 `code` batch: [(utf8, llo, lhi, spans)] -> [(is_err, para_lvl, para_flags, runs)]."""
+    in_path = work / f"{exe.name}.{tag}.in"
+    out_path = work / f"{exe.name}.{tag}.out"
+    payload = bytearray(struct.pack("<I", len(jobs)))
+    for utf8, llo, lhi, spans in jobs:
+        payload.extend(struct.pack("<I", len(utf8)))
+        payload.extend(utf8)
+        payload.extend(struct.pack("<III", llo, lhi, len(spans)))
+        for lo, hi, kind in spans:
+            payload.extend(struct.pack("<IIB", lo, hi, kind))
+    in_path.write_bytes(payload)
+    subprocess.run([exe, "code", in_path, out_path], check=True)
+    blob = out_path.read_bytes()
+    off = 0
+    results = []
+    for _ in range(len(jobs)):
+        is_err, plvl, pflags, nruns = struct.unpack_from("<BBII", blob, off)
+        off += 10
+        runs = []
+        for _ in range(nruns):
+            bs, be, rl, rd, rfl = struct.unpack_from("<IIBBB", blob, off)
+            off += 11
+            runs.append((bs, be, rl, rd, rfl))
+        results.append((bool(is_err), plvl, pflags, runs))
+    assert off == len(blob), f"{exe.name}.{tag}: trailing output bytes"
+    return results
+
+
+def verify_code_line_result(
+    ctx: str,
+    utf8: bytes,
+    llo: int,
+    lhi: int,
+    spans: list[tuple[int, int, int]],
+    is_err: bool,
+    plvl: int,
+    pflags: int,
+    runs: list[tuple[int, int, int, int, int]],
+    ucd: gen.UcdBidiData,
+    want_spoof_subset: set[int] | None = None,
+    expect_zero_spoof: bool = False,
+) -> None:
+    assert not is_err, f"{ctx}: analyze_code_line unexpectedly failed"
+    assert plvl == 0, f"{ctx}: code line paragraph_level={plvl}, expected 0"
+    assert (pflags & PARA_CODE_MODE) != 0, f"{ctx}: PARA_CODE_MODE missing in flags {pflags:#x}"
+    if want_spoof_subset is not None:
+        for bit in want_spoof_subset:
+            assert (pflags & bit) != 0, f"{ctx}: missing spoof bit {bit} in paragraph_flags {pflags:#x}"
+    if expect_zero_spoof:
+        assert (pflags & ALL_SPOOF_BITS) == 0, f"{ctx}: unexpected spoof bits in {pflags:#x}"
+
+    # 1. Exact byte coverage of [llo, lhi) with zero gaps and zero overlaps.
+    covered = bytearray(lhi - llo)
+    for bs, be, rl, rd, _ in runs:
+        assert llo <= bs < be <= lhi, f"{ctx}: invalid run bounds ({bs}, {be}) in [{llo}, {lhi})"
+        assert rd == (rl & 1), f"{ctx}: run dir {rd} != level parity {rl}"
+        for b in range(bs - llo, be - llo):
+            assert covered[b] == 0, f"{ctx}: byte {llo + b} covered twice"
+            covered[b] = 1
+    assert all(x == 1 for x in covered), f"{ctx}: uncovered bytes in [{llo}, {lhi})"
+
+    # 2. Independent HL4 per-segment UAX #9 reference visual order & strictly ascending token order!
+    segs = partition_code_segments(len(utf8), spans)
+    is_pure = (pflags & PARA_PURE_LTR) != 0
+    if is_pure:
+        assert len(runs) == (1 if llo < lhi else 0)
+        if runs:
+            assert runs[0][:4] == (llo, lhi, 0, 0)
+
+    # Build expected visual visible character byte-offsets from left to right across clipped segments.
+    want_vis_bytes: list[int] = []
+    seg_ranges: list[tuple[int, int]] = []
+    for slo, shi, skind in segs:
+        clo = max(slo, llo)
+        chi = min(shi, lhi)
+        if clo >= chi:
+            continue
+        seg_ranges.append((clo, chi))
+        seg_bytes = utf8[slo:shi]
+        char_ranges = utf8_char_ranges(seg_bytes)
+        cps = [cp for _, _, cp in char_ranges]
+        sdir = "AutoLtr" if skind in (K_STRING, K_COMMENT) else "FixedLtr"
+        res = ref.analyze_codepoints(cps, para_dir=sdir, ucd=ucd)
+        # Map clipped [clo - slo, chi - slo) to character indices inside this segment
+        b2c = {0: 0}
+        for ci, (_, be, _) in enumerate(char_ranges):
+            b2c[be] = ci + 1
+        c_lo, c_hi = b2c[clo - slo], b2c[chi - slo]
+        _, vis_abs = ref.reorder_line_l1_l2(res.orig_types, res.resolved_levels, res.para_level, c_lo, c_hi)
+        for ci in vis_abs:
+            want_vis_bytes.append(slo + char_ranges[ci][0])
+
+    # Every run on a non-pure-LTR code line must lie strictly inside ONE segment, and
+    # segments must appear in strictly non-decreasing logical order left-to-right!
+    if not is_pure:
+        prev_seg_idx = -1
+        for bs, be, _, _, _ in runs:
+            found_seg = -1
+            for si, (clo, chi) in enumerate(seg_ranges):
+                if clo <= bs and be <= chi:
+                    found_seg = si
+                    break
+            assert found_seg >= 0, f"{ctx}: run [{bs},{be}) crossed a lexer span boundary! segs={seg_ranges}"
+            assert found_seg >= prev_seg_idx, (
+                f"{ctx}: lexer spans reordered visually! run [{bs},{be}) seg {found_seg} after seg {prev_seg_idx}"
+            )
+            prev_seg_idx = found_seg
+
+    # Reconstruct visible character visual order from emitted visual runs and match reference 100%!
+    all_chars = utf8_char_ranges(utf8)
+    x9_classes = {"LRE", "LRO", "RLE", "RLO", "PDF", "BN"}
+    got_vis_bytes: list[int] = []
+    for bs, be, rl, rd, _ in runs:
+        run_vis = [
+            cs for cs, ce, cp in all_chars
+            if bs <= cs and ce <= be and ucd.bidi_class[cp] not in x9_classes
+        ]
+        if rd == 1:
+            run_vis.reverse()
+        got_vis_bytes.extend(run_vis)
+    assert got_vis_bytes == want_vis_bytes, (
+        f"{ctx}: visual character order mismatch vs HL4 uax9_reference:\n  got ={got_vis_bytes}\n  want={want_vis_bytes}"
+    )
+
+
+def verify_wp16_exe(
+    exe: Path,
+    work: Path,
+    repros: list[tuple[str, bytes, list[tuple[int, int, int]], set[int]]],
+    benign: list[tuple[bytes, list[tuple[int, int, int]]]],
+    ucd: gen.UcdBidiData,
+) -> int:
+    subprocess.run([exe], check=True)
+
+    # Assemble all Part 2 HL4 batch cases:
+    # 1) All 12 CVE-2021-42574 reproducers (commenting-out, early-return, stretched-string)
+    # 2) All 200 benign Hebrew/Arabic code lines
+    # 3) Dedicated adversarial HL4 cases (stray PDI in string, adjacent RTL tokens, HL4 base dir,
+    #    empty spans, mixed-dir identifiers, pure-LTR lines, and wrapped sub-line slices)
+    cases: list[tuple[str, bytes, int, int, list[tuple[int, int, int]], set[int] | None, bool]] = []
+
+    for name, utf8, spans, want_flags in repros:
+        cases.append((f"repro:{name}", utf8, 0, len(utf8), spans, want_flags, False))
+
+    for i, (utf8, spans) in enumerate(benign):
+        cases.append((f"benign#{i}", utf8, 0, len(utf8), spans, None, True))
+
+    # Adversarial HL4 cases explicitly required by AT-BIDI-15
+    stray_pdi = f'if (s == "שלום{PDI}עולם") {{ run("مرحبا"); }}'
+    cases.append((
+        "adv:stray_pdi_in_string",
+        stray_pdi.encode("utf-8"),
+        0,
+        len(stray_pdi.encode("utf-8")),
+        sorted([
+            span_of(stray_pdi, "s", K_IDENT),
+            span_of(stray_pdi, f"שלום{PDI}עולם", K_STRING),
+            span_of(stray_pdi, "run", K_IDENT),
+            span_of(stray_pdi, "مرحبا", K_STRING),
+        ]),
+        {SPOOF_STRAY_POP},
+        False,
+    ))
+
+    stray_pdf = f'x = "א{PDF}ב" + "ג"'
+    cases.append((
+        "adv:stray_pdf_in_string",
+        stray_pdf.encode("utf-8"),
+        0,
+        len(stray_pdf.encode("utf-8")),
+        sorted([
+            span_of(stray_pdf, "x", K_IDENT),
+            span_of(stray_pdf, f"א{PDF}ב", K_STRING),
+            span_of(stray_pdf, "ג", K_STRING),
+        ]),
+        {SPOOF_STRAY_POP},
+        False,
+    ))
+
+    # Two adjacent RTL tokens (0 gap AND punctuation gap) across Identifier, StringContent, CommentContent
+    adj_id = "שלוםעולם"
+    adj_id_b = adj_id.encode("utf-8")
+    mid_b = len("שלום".encode("utf-8"))
+    for kind, label in ((K_IDENT, "ident"), (K_STRING, "string"), (K_COMMENT, "comment")):
+        cases.append((
+            f"adv:adjacent_rtl_{label}",
+            adj_id_b,
+            0,
+            len(adj_id_b),
+            [(0, mid_b, kind), (mid_b, len(adj_id_b), kind)],
+            None,
+            True,
+        ))
+
+    adj_op = "שלום + עולם + مرحبا"
+    cases.append((
+        "adv:adjacent_rtl_with_ops",
+        adj_op.encode("utf-8"),
+        0,
+        len(adj_op.encode("utf-8")),
+        sorted([
+            span_of(adj_op, "שלום", K_IDENT),
+            span_of(adj_op, "+", K_PUNCT),
+            span_of(adj_op, "עולם", K_IDENT),
+            span_of(adj_op, "مرحبا", K_IDENT),
+        ]),
+        None,
+        True,
+    ))
+
+    # HL4 base-dir contrast: same RTL+digits text as StringContent (AutoLtr -> level 1) vs Identifier (FixedLtr -> level 0)
+    rtl_num = "שלום 123 "
+    rtl_num_b = rtl_num.encode("utf-8")
+    for kind, label in ((K_STRING, "str"), (K_COMMENT, "cmt"), (K_IDENT, "id"), (K_PUNCT, "punct"), (K_OTHER, "other")):
+        cases.append((
+            f"adv:basedir_{label}",
+            rtl_num_b,
+            0,
+            len(rtl_num_b),
+            [(0, len(rtl_num_b), kind)],
+            None,
+            True,
+        ))
+
+    # Empty string span "" beside RTL comment + pure-LTR code line + mixed-dir identifier + wrapped sub-line
+    emp_str = 's = ""; // שלום 42'
+    emp_str_b = emp_str.encode("utf-8")
+    q_pos = emp_str.index('""') + 1
+    cases.append((
+        "adv:empty_span_with_rtl",
+        emp_str_b,
+        0,
+        len(emp_str_b),
+        sorted([
+            span_of(emp_str, "s", K_IDENT),
+            (q_pos, q_pos, K_STRING),
+            span_of(emp_str, "שלום 42", K_COMMENT),
+        ]),
+        None,
+        True,
+    ))
+
+    pure_code = 'int64:val = 123i64; // pure ASCII + Latin-1 café'
+    pure_code_b = pure_code.encode("utf-8")
+    cases.append((
+        "adv:pure_ltr_code",
+        pure_code_b,
+        0,
+        len(pure_code_b),
+        sorted([
+            span_of(pure_code, "val", K_IDENT),
+            span_of(pure_code, "pure ASCII + Latin-1 café", K_COMMENT),
+        ]),
+        None,
+        True,
+    ))
+
+    mix_ident = 'int64:user_שלום = 1i64;'
+    mix_ident_b = mix_ident.encode("utf-8")
+    cases.append((
+        "adv:mixed_dir_ident_flag",
+        mix_ident_b,
+        0,
+        len(mix_ident_b),
+        [span_of(mix_ident, "user_שלום", K_IDENT)],
+        {SPOOF_MIXED_DIR_IDENTIFIER},
+        False,
+    ))
+
+    # Wrapped sub-line cutting mid-way through a multi-span Trojan Source reproducer
+    w_name, w_utf8, w_spans, w_flags = repros[0]
+    w_ranges = utf8_char_ranges(w_utf8)
+    w_mid = w_ranges[len(w_ranges) // 2][0]
+    cases.append((f"adv:wrap_first_half:{w_name}", w_utf8, 0, w_mid, w_spans, w_flags, False))
+    cases.append((f"adv:wrap_second_half:{w_name}", w_utf8, w_mid, len(w_utf8), w_spans, w_flags, False))
+
+    batch_jobs = [(u, llo, lhi, sp) for _, u, llo, lhi, sp, _, _ in cases]
+    results = run_code_batch(exe, work, "hl4_all", batch_jobs)
+    for (label, utf8, llo, lhi, spans, want_spoof, expect_zero), (is_err, plvl, pflags, runs) in zip(cases, results):
+        verify_code_line_result(
+            f"{exe.name} {label}",
+            utf8, llo, lhi, spans,
+            is_err, plvl, pflags, runs, ucd,
+            want_spoof_subset=want_spoof,
+            expect_zero_spoof=expect_zero,
+        )
+    return len(cases)
+
+
+def check_ir_and_reachability(
+    ll_wp15: Path, ll_wp16: Path, keep: Path
+) -> tuple[int, int]:
+    all_t_funcs: dict[str, str] = {}
+    for ll_path in (ll_wp15, ll_wp16):
+        ir = ll_path.read_text()
+        funcs = {m[1] or m[2]: m[3] for m in FUNCTION.finditer(ir)}
+        t_funcs = {k: v for k, v in funcs.items() if k.startswith("npk.trojan_hl4.")}
+        all_t_funcs.update(t_funcs)
+        for name, body in t_funcs.items():
+            for line in body.split("\n"):
+                assert not FLOAT.search(line), f"floating point in {name}: {line.strip()}"
+                assert not re.search(r"\b(?:call|invoke)\b[^@(]*%[\w.]+\(", line), f"indirect call in {name}: {line.strip()}"
+        graph = {n: {a or b for a, b in NAME.findall(body)} & funcs.keys() for n, body in funcs.items()}
+        for name in t_funcs:
+            seen_fn, todo = set(), list(graph[name])
+            while todo:
+                cur = todo.pop()
+                if cur not in seen_fn:
+                    seen_fn.add(cur)
+                    todo += graph[cur]
+            assert name not in seen_fn, f"recursion in {name}"
+
+    expected = WP15_FUNCS | WP16_FUNCS
+    assert set(all_t_funcs) == expected, f"unexpected trojan_hl4 functions: got {sorted(all_t_funcs)}, want {sorted(expected)}"
 
     if os.environ.get("NPKTEXT_BIDI_ALLOW_NO_NIKOS") == "1" and not list(keep.glob("*.db")):
-        return 0, len(t_funcs)
+        return 0, len(all_t_funcs)
     places, seen = collections.defaultdict(set), collections.defaultdict(set)
     for ll in keep.glob("*.ll"):
         text = ll.read_text()
         lines = {m[1]: int(m[2]) for m in re.finditer(r"^!(\d+) = !DILocation\(line: (\d+)", text, re.M)}
-        code = {name: accesses(m[3], lines) for m in FUNCTION.finditer(text) if (name := m[1] or m[2]) in t_funcs}
+        code = {name: accesses(m[3], lines) for m in FUNCTION.finditer(text) if (name := m[1] or m[2]) in all_t_funcs}
         for name, (form, found) in code.items():
             places[name, form] |= set(found.values())
         for db_path in keep.glob(f"{ll.stem}.*.db"):
@@ -471,35 +855,62 @@ def check_ir_and_reachability(ll_path: Path, keep: Path) -> tuple[int, int]:
     for (name, form), found in places.items():
         left = len(found - seen[name, form])
         best[name] = min(best.get(name, (left, len(found))), (left, len(found)))
-    assert set(best) == set(t_funcs), f"uncalled functions: {sorted(set(t_funcs) - set(best))}"
+    assert set(best) == set(all_t_funcs), f"uncalled functions: {sorted(set(all_t_funcs) - set(best))}"
     unreached = {n: left for n, (left, _) in sorted(best.items()) if left}
     assert not unreached, f"unreached accesses in trojan_hl4: {unreached}"
-    return sum(n for _, n in best.values()), len(t_funcs)
+    return sum(n for _, n in best.values()), len(all_t_funcs)
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="npktext-bidi-wp15-") as tmp:
+    ucd = ref.get_ucd_data()
+    repros = build_cve_reproducers()
+    benign = build_benign_200_lines()
+
+    with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="npktext-bidi-trojan-") as tmp, ThreadPoolExecutor(3) as pool:
         work = Path(tmp)
         keep = work / "keep"
         keep.mkdir()
-        prefix = Path(subprocess.check_output([ROOT / "scripts/build.sh", "-o", work / "out", SOURCE], text=True).strip())
+        p15 = Path(subprocess.check_output([ROOT / "scripts/build.sh", "-o", work / "out15", SOURCE_WP15], text=True).strip())
+        p16 = Path(subprocess.check_output([ROOT / "scripts/build.sh", "-o", work / "out16", SOURCE_WP16], text=True).strip())
 
-        n_repros = n_benign = 0
+        proofs = [
+            pool.submit(
+                subprocess.run,
+                [ROOT / "scripts/verify_nikos.sh", f"{p15}.ll"],
+                check=True,
+                env={**os.environ, "NIKOS_KEEP": str(keep)},
+            ),
+            *[
+                pool.submit(
+                    subprocess.run,
+                    [ROOT / "scripts/verify_nikos.sh", f"{p16}.ll", f"npk.{SOURCE_WP16.stem}.{name}"],
+                    check=True,
+                    env={**os.environ, "NIKOS_KEEP": str(keep)},
+                )
+                for name in HARNESSES_WP16
+            ],
+        ]
+
+        n_repros = n_benign = n_hl4 = 0
         for level in ("O0", "O2"):
-            n_repros, n_benign = verify_exe(Path(f"{prefix}.{level}"), work)
+            n_repros, n_benign = verify_exe(Path(f"{p15}.{level}"), work)
+            n_hl4 = verify_wp16_exe(Path(f"{p16}.{level}"), work, repros, benign, ucd)
 
-        subprocess.run(
-            [ROOT / "scripts/verify_nikos.sh", f"{prefix}.ll"],
-            check=True,
-            env={**os.environ, "NIKOS_KEEP": str(keep)},
-        )
-        total_acc, n_funcs = check_ir_and_reachability(Path(f"{prefix}.ll"), keep)
+        for job in proofs:
+            job.result()
+
+        total_acc, n_funcs = check_ir_and_reachability(Path(f"{p15}.ll"), Path(f"{p16}.ll"), keep)
 
     print(
-        f"WP-15 PASS (AT-BIDI-15 Part 1): {n_repros}/{n_repros} CVE-2021-42574 reproducers (Nitpick/C/Python) flagged "
-        f"with exact control offsets, 0/{n_benign} findings on benign Hebrew/Arabic lines, mixed-dir identifiers & "
-        f"pagination verified at -O0/-O2; "
-        + (f"NIKOS SKIPPED (IR checked: 0 floats/recursion in {n_funcs} functions)" if total_acc == 0 else f"NIKOS SAFE ({total_acc}/{total_acc} accesses in {n_funcs} functions)")
+        f"WP-15+16 PASS (PORT-BIDI-09, AT-BIDI-15): {n_repros}/{n_repros} CVE-2021-42574 reproducers (Nitpick/C/Python) "
+        f"flagged with exact control offsets, 0/{n_benign} findings on benign Hebrew/Arabic lines, and {n_hl4} HL4 "
+        f"analyze_code_line cases (all reproducers, benign lines, stray PDI/PDF, adjacent RTL tokens, wrapped slices) "
+        f"verified in ascending token order at -O0/-O2; "
+        + (
+            f"NIKOS SKIPPED (IR checked: 0 floats/recursion across all {n_funcs} functions)"
+            if total_acc == 0
+            else f"NIKOS SAFE ({total_acc}/{total_acc} accesses across all {n_funcs} functions)"
+        )
     )
 
 

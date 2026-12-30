@@ -1,9 +1,8 @@
 mod:trojan_hl4;
 
-// WP-15 (Track D, Part 1 of PORT-BIDI-09): Stateless CVE-2021-42574 Trojan Source auditor
-// (`audit_trojan_source`) detecting unclosed embeddings/overrides/isolates, stray PDF/PDI pops,
-// explicit LRO/RLO overrides, and mixed-direction identifiers.
-// WP-16 extends this file with Part 2 (UAX #9 HL4 structured-code mode `analyze_code_line`).
+// WP-15 & WP-16 (Track D, PORT-BIDI-09): Stateless CVE-2021-42574 Trojan Source auditor
+// (`audit_trojan_source`) and UAX #9 HL4 per-token structured-code analyzer (`analyze_code_line`).
+use "../core/implicit_i1_i2.npk".*;
 use "../session/bidi_session.npk".*;
 use "../session/utf8_fastpath.npk".*;
 use "../ucd/ucd_lookup.npk".*;
@@ -346,4 +345,189 @@ pub func:audit_trojan_source = int64(
 ) {
     relay validate_audit_args(utf8, spans, from_byte);
     pass (raw audit_trojan_source_validated(utf8, spans, from_byte, out));
+};
+
+// --- WP-16 (Track D, Part 2 of PORT-BIDI-09): UAX #9 HL4 Structured-Code Mode ---
+
+// HL4 base-direction rule: StringContent and CommentContent derive base level from P2/P3
+// on their own text (AutoLtr fallback 0); every other syntax kind uses base level 0.
+func:span_base_dir = ParagraphDir(SyntaxKind:kind) pure never fails {
+    if ((kind == SyntaxKind.StringContent) || (kind == SyntaxKind.CommentContent)) {
+        pass ParagraphDir.AutoLtr;
+    }
+    pass ParagraphDir.FixedLtr;
+};
+
+// Maximum code-point count among all non-pure-LTR segments (spans and uncovered gaps)
+// so scratch allocation never scales with large pure-LTR code prefixes.
+func:max_code_span_chars = int64(
+    fixed uint8[]:utf8, fixed SyntaxSpan[]:spans
+) never fails {
+    int64:n = utf8.len;
+    int64:best = 0i64;
+    int64:cursor = 0i64;
+    int64:k = 0i64;
+    while (k < spans.len) decreases (spans.len - k) {
+        SyntaxSpan:sp = spans[k];
+        if ((sp.byte_lo > cursor) && (sp.byte_lo <= n)) {
+            fixed uint8[]:gap = utf8[cursor...sp.byte_lo];
+            if (!(raw is_pure_ltr_utf8(gap))) {
+                int64:gc = raw utf8_count_codepoints(gap);
+                if (gc > best) { best = gc; }
+            }
+        }
+        if ((sp.byte_hi > sp.byte_lo) && (sp.byte_lo >= 0i64) && (sp.byte_hi <= n)) {
+            fixed uint8[]:seg = utf8[sp.byte_lo...sp.byte_hi];
+            if (!(raw is_pure_ltr_utf8(seg))) {
+                int64:sc = raw utf8_count_codepoints(seg);
+                if (sc > best) { best = sc; }
+            }
+        }
+        cursor = sp.byte_hi;
+        k = k +% 1i64;
+    }
+    if ((cursor >= 0i64) && (cursor < n)) {
+        fixed uint8[]:tail = utf8[cursor...n];
+        if (!(raw is_pure_ltr_utf8(tail))) {
+            int64:tc = raw utf8_count_codepoints(tail);
+            if (tc > best) { best = tc; }
+        }
+    }
+    pass best;
+};
+
+// Stores a pure-LTR code segment directly into `s.paras[slot]` at level 0 with BYTE_SEG_START
+// on its first character and BYTE_CONT on UTF-8 continuation bytes, without touching scratch.
+func:store_pure_ltr_code_segment = NIL(
+    BidiSession->:s, int64:slot, fixed uint8[]:utf8, int64:seg_start, int64:seg_end
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count)) { pass NIL; }
+    int64:llen = s.paras[slot].levels.len;
+    int64:clen_buf = s.paras[slot].classes.len;
+    if ((seg_start < 0i64) || (seg_end > llen) || (seg_end > clen_buf)
+        || (seg_end > utf8.len) || (seg_end <= seg_start)) {
+        pass NIL;
+    }
+
+    int64:pos = seg_start;
+    while (pos < seg_end) decreases (seg_end - pos) {
+        Utf8Step:st = raw utf8_decode_next(utf8, pos);
+        int64:adv = st.len => int64;
+        if (adv <= 0i64) { break; }
+        uint8:props = raw lookup_bidi_props(st.cp);
+        uint8:orig_cls = props & PROP_CLASS;
+        uint8:lvl_byte = props & PROP_MIRRORED;
+        uint8:start_bit = is (pos == seg_start) : BYTE_SEG_START : 0u8;
+        uint8:cls_byte = orig_cls | start_bit;
+
+        int64:b = 0i64;
+        while ((b < adv) && (pos < seg_end)) decreases (adv - b) {
+            s.paras[slot].levels[pos] = lvl_byte;
+            s.paras[slot].classes[pos] = is (b == 0i64) : cls_byte : (cls_byte | BYTE_CONT);
+            pos = pos +% 1i64;
+            b = b +% 1i64;
+        }
+    }
+    pass NIL;
+};
+
+// Detects whether an Identifier span decoded in `s.scratch.chars[0..n]` mixes strong L and R/AL.
+func:ident_mixed_dir_flag = uint32(BidiSession->:s, int64:n) never fails {
+    if ((n <= 0i64) || (n > s.scratch.chars.count)) { pass 0u32; }
+    bool:has_l = false;
+    bool:has_r = false;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:orig = s.scratch.chars[i].props & PROP_CLASS;
+        if (orig == CLS_L) {
+            has_l = true;
+        } else if ((orig == CLS_R) || (orig == CLS_AL)) {
+            has_r = true;
+        }
+        if (has_l && has_r) { pass SPOOF_MIXED_DIR_IDENTIFIER; }
+        i = i +% 1i64;
+    }
+    pass 0u32;
+};
+
+// Analyses one independent HL4 segment [seg_start, seg_end) of `kind` into `s.paras[slot]`,
+// returning its PARA_*/SPOOF_* flag bits. Pure-LTR segments bypass scratch completely.
+func:analyze_code_segment = uint32(
+    BidiSession->:s, int64:slot, fixed uint8[]:utf8,
+    int64:seg_start, int64:seg_end, SyntaxKind:kind
+) never fails {
+    if ((seg_start < 0i64) || (seg_end > utf8.len) || (seg_end <= seg_start)) { pass 0u32; }
+    fixed uint8[]:seg = utf8[seg_start...seg_end];
+    if (raw is_pure_ltr_utf8(seg)) {
+        drop store_pure_ltr_code_segment(s, slot, utf8, seg_start, seg_end);
+        pass 0u32;
+    }
+    int64:cap = s.scratch.chars.count;
+    int64:n = raw decode_segment_chars(seg, s.scratch.chars[0i64...cap]);
+    if ((n <= 0i64) || (n >= cap) || (n > s.scratch.link.count) || (n > s.scratch.order.count)) {
+        pass 0u32;
+    }
+    drop link_isolates(
+        s.scratch.chars[0i64...n],
+        s.scratch.link[0i64...n],
+        s.scratch.order[0i64...n]
+    );
+    ParagraphDir:dir = raw span_base_dir(kind);
+    uint8:seg_lvl = raw resolve_paragraph_level(
+        s.scratch.chars[0i64...n], s.scratch.link[0i64...n], dir
+    );
+    uint32:sf = raw analyze_segment_in_scratch(s, seg, n, seg_lvl);
+    uint32:mf = is (kind == SyntaxKind.Identifier) : (raw ident_mixed_dir_flag(s, n)) : 0u32;
+    uint32:rf = raw store_segment_bytes(s, slot, seg_start, seg_end, n, seg_lvl);
+    pass (sf | mf | rf);
+};
+
+func:analyze_code_line_body = NIL(
+    BidiSession->:s, int64:slot, fixed uint8[]:utf8, fixed SyntaxSpan[]:spans
+) never fails {
+    if ((slot < 0i64) || (slot >= s.paras.count)) { pass NIL; }
+    int64:blen = utf8.len;
+    uint32:all_flags = PARA_CODE_MODE;
+    int64:cursor = 0i64;
+    int64:k = 0i64;
+    while (k < spans.len) decreases (spans.len - k) {
+        SyntaxSpan:sp = spans[k];
+        if (sp.byte_lo > cursor) {
+            all_flags = all_flags | (raw analyze_code_segment(s, slot, utf8, cursor, sp.byte_lo, SyntaxKind.Other));
+        }
+        if (sp.byte_hi > sp.byte_lo) {
+            all_flags = all_flags | (raw analyze_code_segment(s, slot, utf8, sp.byte_lo, sp.byte_hi, sp.kind));
+        }
+        cursor = sp.byte_hi;
+        k = k +% 1i64;
+    }
+    if (cursor < blen) {
+        all_flags = all_flags | (raw analyze_code_segment(s, slot, utf8, cursor, blen, SyntaxKind.Other));
+    }
+    s.paras[slot].level = 0u8;
+    s.paras[slot].flags = all_flags;
+    pass NIL;
+};
+
+// PORT-BIDI-09 public entry (WP-16): UAX #9 HL4 structured-code analyzer. Each lexer span
+// (and uncovered gap, treated as SyntaxKind.Other) is analysed as an independent segment so
+// RTL literals, stray PDF/PDI pops, unclosed overrides/isolates, and adjacent RTL tokens can
+// never visually reorder surrounding code. Pure-LTR lines take the O(1) zero-scratch fast path.
+pub func:analyze_code_line = ParaId(
+    BidiSession->:s, fixed uint8[]:utf8, fixed SyntaxSpan[]:spans
+) {
+    relay validate_syntax_spans(utf8, spans);
+    if (raw is_pure_ltr_utf8(utf8)) {
+        ParaId:lid_p = relay para_open_ltr(s, utf8.len);
+        int64:lslot = relay para_index(s, lid_p);
+        s.paras[lslot].flags = PARA_PURE_LTR | PARA_CODE_MODE;
+        pass lid_p;
+    }
+    if (utf8.len > s.lim.max_para_bytes) { fail BidiParaTooLong; }
+    int64:max_chars = raw max_code_span_chars(utf8, spans);
+    if (max_chars > utf8.len) { max_chars = utf8.len; }
+    ParaId:para_id = relay para_open(s, utf8.len, max_chars);
+    int64:slot = relay para_index(s, para_id);
+    drop analyze_code_line_body(s, slot, utf8, spans);
+    pass para_id;
 };

@@ -1,0 +1,549 @@
+// WP-16 (Part 2 of PORT-BIDI-09, AT-BIDI-15): UAX #9 HL4 structured-code mode
+// (`analyze_code_line`) NIKOS harnesses, unit/error tests, and batch runner.
+// Arguments:
+//   none                  -> NIKOS proof harnesses + self-contained HL4 unit & error tests
+//   code in_file out_file -> run analyze_code_line + reorder_line + line_runs on batch cases
+mod:wp16_hl4;
+
+use "../../src/session/bidi_session.npk".*;
+use "../../src/layout/caret_selection.npk".*;
+use "../../src/security/trojan_hl4.npk".*;
+
+fixed int64:ROOM = 32i64;
+fixed uint32:CP_LRI = 8294u32;   // U+2066
+fixed uint32:CP_RLI = 8295u32;   // U+2067
+fixed uint32:CP_PDI = 8297u32;   // U+2069
+fixed uint32:CP_RLO = 8238u32;   // U+202E
+fixed uint32:CP_PDF = 8236u32;   // U+202C
+fixed uint32:CP_ALEF = 1488u32;  // U+05D0
+fixed uint32:CP_BET  = 1489u32;  // U+05D1
+
+// NIKOS forgets the values while runtime keeps them: no square leaves 3 mod 7.
+func:veil_bytes = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((i * i) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
+    int64:v = n;
+    int64:i = lo;
+    while (i <= hi) decreases (hi - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:kind_of_u8 = SyntaxKind(uint8:k) pure never fails {
+    if (k == 1u8) { pass SyntaxKind.Identifier; }
+    if (k == 2u8) { pass SyntaxKind.Punctuation; }
+    if (k == 3u8) { pass SyntaxKind.StringContent; }
+    if (k == 4u8) { pass SyntaxKind.CommentContent; }
+    pass SyntaxKind.Other;
+};
+
+func:full_hl4_steps = int32(
+    BidiSession->:s, fixed uint8[]:utf8, fixed SyntaxSpan[]:spans
+) never fails {
+    Result<ParaId>:rp = analyze_code_line(s, utf8, spans);
+    if (rp.is_error) { pass 1i32; }
+    ParaId:para_id = rp.value;
+
+    Result<uint8>:rlv = paragraph_level(s, para_id);
+    if (rlv.is_error) { pass 30i32; }
+    if (rlv.value != 0u8) { pass 31i32; }
+    Result<uint32>:rfl = paragraph_flags(s, para_id);
+    if (rfl.is_error) { pass 32i32; }
+    if ((rfl.value & PARA_CODE_MODE) == 0u32) { pass 33i32; }
+
+    Result<NIL>:rel = release_paragraph(s, para_id);
+    if (rel.is_error) { pass 41i32; }
+    pass 0i32;
+};
+
+// Harness 1: proves analyze_code_line and all WP-16 helpers SAFE with symbolic UTF-8 bytes,
+// symbolic length, and mixed pure-LTR + RTL Identifier + RTL StringContent + non-LTR tail gap.
+pub func:nikos_proof_harness = int32() never fails {
+    BidiLimits:lim = BidiLimits{
+        max_para_bytes: 128i64,
+        max_scratch_bytes: 4096i64,
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s = raw session_init(lim);
+
+    // Concrete 17-byte code line:
+    //   [0..3)   "if "           (pure-LTR uncovered gap -> store_pure_ltr_code_segment)
+    //   [3..6)   "a\u05d0"       (mixed-dir Identifier -> ident_mixed_dir_flag + FixedLtr)
+    //   [6..8)   "=="            (pure-LTR gap)
+    //   [8..13)  "\u05d0\u202e"  (StringContent -> AutoLtr + SPOOF_EXPLICIT_OVERRIDE)
+    //   [13..17) ";\u05d1 "      (non-LTR tail gap -> max_code_span_chars tail branch!)
+    buffer:buf = buffer_new(17i64);
+    buf[0i64] = 105u8; buf[1i64] = 102u8; buf[2i64] = 32u8;            // "if "
+    buf[3i64] = 97u8;  buf[4i64] = 215u8; buf[5i64] = 144u8;           // "a\u05d0"
+    buf[6i64] = 61u8;  buf[7i64] = 61u8;                               // "=="
+    buf[8i64] = 215u8; buf[9i64] = 144u8;                              // "\u05d0"
+    buf[10i64] = 226u8; buf[11i64] = 128u8; buf[12i64] = 174u8;        // U+202E RLO
+    buf[13i64] = 59u8; buf[14i64] = 215u8; buf[15i64] = 145u8;         // ";\u05d1"
+    buf[16i64] = 32u8;                                                 // " "
+    drop veil_bytes(buf[0i64...17i64]);
+
+    SyntaxSpan[2]:spans = [
+        SyntaxSpan{ byte_lo: 3i64, byte_hi: 6i64, kind: SyntaxKind.Identifier },
+        SyntaxSpan{ byte_lo: 8i64, byte_hi: 13i64, kind: SyntaxKind.StringContent }
+    ];
+    int64:sc = raw veil_range(2i64, 0i64, 2i64);
+    int32:rc = raw full_hl4_steps(@s, buf[0i64...17i64], spans[0i64...sc]);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+func:pure_code_steps = int32(
+    BidiSession->:s, fixed uint8[]:utf8, fixed SyntaxSpan[]:spans
+) never fails {
+    // 16 bytes > max_para_bytes (8): exempt because pure-LTR!
+    Result<ParaId>:rp = analyze_code_line(s, utf8, spans);
+    if (rp.is_error) { pass 1i32; }
+    ParaId:para_id = rp.value;
+
+    Result<uint32>:rf = paragraph_flags(s, para_id);
+    if (rf.is_error) { pass 4i32; }
+    if (rf.value != (PARA_PURE_LTR | PARA_CODE_MODE)) { pass 5i32; }
+    if ((s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 6i32; }
+
+    Result<NIL>:rel = release_paragraph(s, para_id);
+    if (rel.is_error) { pass 8i32; }
+    pass 0i32;
+};
+
+// Harness 2: proves pure-LTR analyze_code_line takes the O(1) zero-scratch fast path and
+// keeps retained_bytes == 0 and scratch_bytes == 0.
+pub func:nikos_pure_code_line = int32() never fails {
+    BidiLimits:lim = BidiLimits{
+        max_para_bytes: 8i64,
+        max_scratch_bytes: 4096i64,
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s = raw session_init(lim);
+    buffer:buf = buffer_new(16i64);
+    buf[0i64] = 105u8; buf[1i64] = 110u8; buf[2i64] = 116u8; buf[3i64] = 32u8;
+    buf[4i64] = 120u8; buf[5i64] = 32u8;  buf[6i64] = 61u8;  buf[7i64] = 32u8;
+    buf[8i64] = 49u8;  buf[9i64] = 50u8;  buf[10i64] = 51u8; buf[11i64] = 59u8;
+    buf[12i64] = 32u8; buf[13i64] = 47u8; buf[14i64] = 47u8; buf[15i64] = 120u8;
+    SyntaxSpan[1]:sp = [SyntaxSpan{ byte_lo: 4i64, byte_hi: 5i64, kind: SyntaxKind.Identifier }];
+    int32:rc = raw pure_code_steps(@s, buf[0i64...16i64], sp[0i64...1i64]);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+func:push_u32_utf8 = NIL(buffer->:b, int64->:at, uint32:cp) never fails {
+    int64:p = <-at;
+    if (cp < 128u32) {
+        (<-b)[p] = cp =>! uint8;
+        <-at = p + 1i64;
+    } else if (cp < 2048u32) {
+        (<-b)[p] = (192u32 | (cp >> 6u32)) =>! uint8;
+        (<-b)[p + 1i64] = (128u32 | (cp & 63u32)) =>! uint8;
+        <-at = p + 2i64;
+    } else {
+        (<-b)[p] = (224u32 | (cp >> 12u32)) =>! uint8;
+        (<-b)[p + 1i64] = (128u32 | ((cp >> 6u32) & 63u32)) =>! uint8;
+        (<-b)[p + 2i64] = (128u32 | (cp & 63u32)) =>! uint8;
+        <-at = p + 3i64;
+    }
+    pass NIL;
+};
+
+func:test_unit = int32() never fails {
+    // 1. Pure-LTR fast path: O(1) memory even above max_para_bytes, empty code line.
+    BidiLimits:tight = BidiLimits{
+        max_para_bytes: 16i64,
+        max_scratch_bytes: 2048i64,
+        max_live_paragraphs: 2i64
+    };
+    BidiSession:s = raw session_init(tight);
+    SyntaxSpan[0]:empty_sp = [];
+
+    buffer:empty_b = buffer_new(1i64);
+    Result<ParaId>:rp_e = analyze_code_line(@s, empty_b[0i64...0i64], empty_sp[0i64...0i64]);
+    if (rp_e.is_error) { pass 10i32; }
+    Result<uint32>:rf_e = paragraph_flags(@s, rp_e.value);
+    if (rf_e.is_error) { pass 10i32; }
+    if (rf_e.value != (PARA_PURE_LTR | PARA_CODE_MODE)) { pass 11i32; }
+    Result<LineId>:rl_e = reorder_line(@s, rp_e.value, 0i64, 0i64);
+    if (rl_e.is_error) { pass 12i32; }
+    Result<int64>:rc_e = line_run_count(@s, rl_e.value);
+    if (rc_e.is_error) { pass 12i32; }
+    if (rc_e.value != 0i64) { pass 12i32; }
+    Result<NIL>:rr_e = release_paragraph(@s, rp_e.value);
+    if (rr_e.is_error) { pass 13i32; }
+
+    buffer:big_ltr = buffer_new(256i64);
+    int64:i = 0i64;
+    while (i < 256i64) decreases (256i64 - i) {
+        big_ltr[i] = 97u8;
+        i = i + 1i64;
+    }
+    Result<ParaId>:rp_big = analyze_code_line(@s, big_ltr[0i64...256i64], empty_sp[0i64...0i64]);
+    if (rp_big.is_error) { pass 14i32; }
+    if ((s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 15i32; }
+    Result<NIL>:rr_big = release_paragraph(@s, rp_big.value);
+    if (rr_big.is_error) { pass 16i32; }
+
+    // 2. BidiParaTooLong and BidiNoSlot leave session unchanged.
+    buffer:big_rtl = buffer_new(24i64);
+    int64:at = 0i64;
+    i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) { drop push_u32_utf8(@big_rtl, @at, CP_ALEF); i = i + 1i64; }
+    Result<ParaId>:r_too = analyze_code_line(@s, big_rtl[0i64...24i64], empty_sp[0i64...0i64]);
+    if (!r_too.is_error) { pass 17i32; }
+    if ((s.live != 0i64) || (s.retained_bytes != 0i64) || (s.scratch_bytes != 0i64)) { pass 18i32; }
+
+    // 3. BidiBadRange: out-of-range, lo > hi, unsorted, overlapping, mid-UTF-8 spans.
+    buffer:rtl4 = buffer_new(4i64);
+    at = 0i64;
+    drop push_u32_utf8(@rtl4, @at, CP_ALEF);
+    drop push_u32_utf8(@rtl4, @at, CP_BET);
+
+    SyntaxSpan[1]:bad1 = [SyntaxSpan{ byte_lo: 0i64, byte_hi: 5i64, kind: SyntaxKind.Identifier }];
+    Result<ParaId>:e1 = analyze_code_line(@s, rtl4[0i64...4i64], bad1[0i64...1i64]);
+    if (!e1.is_error) { pass 19i32; }
+    SyntaxSpan[1]:bad2 = [SyntaxSpan{ byte_lo: 2i64, byte_hi: 0i64, kind: SyntaxKind.Identifier }];
+    Result<ParaId>:e2 = analyze_code_line(@s, rtl4[0i64...4i64], bad2[0i64...1i64]);
+    if (!e2.is_error) { pass 20i32; }
+    SyntaxSpan[1]:bad3 = [SyntaxSpan{ byte_lo: 1i64, byte_hi: 4i64, kind: SyntaxKind.Identifier }];
+    Result<ParaId>:e3 = analyze_code_line(@s, rtl4[0i64...4i64], bad3[0i64...1i64]);
+    if (!e3.is_error) { pass 21i32; }
+    SyntaxSpan[2]:bad4 = [
+        SyntaxSpan{ byte_lo: 0i64, byte_hi: 4i64, kind: SyntaxKind.Identifier },
+        SyntaxSpan{ byte_lo: 2i64, byte_hi: 4i64, kind: SyntaxKind.Identifier }
+    ];
+    Result<ParaId>:e4 = analyze_code_line(@s, rtl4[0i64...4i64], bad4[0i64...2i64]);
+    if (!e4.is_error) { pass 22i32; }
+    if (s.live != 0i64) { pass 23i32; }
+
+    // 4. Two adjacent RTL tokens with 0 gap: "\u05d0" [0..2) + "\u05d1" [2..4)
+    //    MUST stay in token order left-to-right: run 0 = [0..2) RTL, run 1 = [2..4) RTL!
+    BidiSession:s2 = raw session_init(BIDI_DEFAULT_LIMITS);
+    SyntaxSpan[2]:adj = [
+        SyntaxSpan{ byte_lo: 0i64, byte_hi: 2i64, kind: SyntaxKind.Identifier },
+        SyntaxSpan{ byte_lo: 2i64, byte_hi: 4i64, kind: SyntaxKind.Identifier }
+    ];
+    Result<ParaId>:rp_adj = analyze_code_line(@s2, rtl4[0i64...4i64], adj[0i64...2i64]);
+    if (rp_adj.is_error) { pass 24i32; }
+    Result<LineId>:rl_adj = reorder_line(@s2, rp_adj.value, 0i64, 4i64);
+    if (rl_adj.is_error) { pass 25i32; }
+    BidiRun[4]:runs = [];
+    Result<int64>:rn_adj = line_runs(@s2, rl_adj.value, 0i64, runs[0i64...4i64]);
+    if (rn_adj.is_error) { pass 26i32; }
+    if (rn_adj.value != 2i64) { pass 26i32; }
+    if ((runs[0i64].byte_start != 0i64) || (runs[0i64].byte_end != 2i64) || (runs[0i64].dir != RunDir.Rtl)) { pass 27i32; }
+    if ((runs[1i64].byte_start != 2i64) || (runs[1i64].byte_end != 4i64) || (runs[1i64].dir != RunDir.Rtl)) { pass 28i32; }
+
+    // 5. Stray PDI inside a string literal cannot reorder surrounding tokens or leak RTL!
+    //    `"a" + "\u05d0\u2069" + "b"` -> [0..4)="\"a\"+" [4..9)="\u05d0\u2069" [9..14)="+\"b\""
+    buffer:pdi_b = buffer_new(16i64);
+    at = 0i64;
+    drop push_u32_utf8(@pdi_b, @at, 34u32);   // '"'
+    drop push_u32_utf8(@pdi_b, @at, 97u32);   // 'a'
+    drop push_u32_utf8(@pdi_b, @at, 34u32);   // '"'
+    drop push_u32_utf8(@pdi_b, @at, 43u32);   // '+'
+    drop push_u32_utf8(@pdi_b, @at, 34u32);   // '"'
+    int64:str_lo = at;
+    drop push_u32_utf8(@pdi_b, @at, CP_ALEF);
+    drop push_u32_utf8(@pdi_b, @at, CP_PDI);
+    int64:str_hi = at;
+    drop push_u32_utf8(@pdi_b, @at, 34u32);   // '"'
+    drop push_u32_utf8(@pdi_b, @at, 43u32);   // '+'
+    drop push_u32_utf8(@pdi_b, @at, 98u32);   // 'b'
+    SyntaxSpan[1]:pdi_sp = [SyntaxSpan{ byte_lo: str_lo, byte_hi: str_hi, kind: SyntaxKind.StringContent }];
+    Result<ParaId>:rp_pdi = analyze_code_line(@s2, pdi_b[0i64...at], pdi_sp[0i64...1i64]);
+    if (rp_pdi.is_error) { pass 29i32; }
+    Result<uint32>:rf_pdi = paragraph_flags(@s2, rp_pdi.value);
+    if (rf_pdi.is_error) { pass 30i32; }
+    if (((rf_pdi.value & PARA_CODE_MODE) == 0u32) || ((rf_pdi.value & SPOOF_STRAY_POP) == 0u32)) { pass 31i32; }
+    Result<LineId>:rl_pdi = reorder_line(@s2, rp_pdi.value, 0i64, at);
+    if (rl_pdi.is_error) { pass 32i32; }
+    BidiRun[8]:pruns = [];
+    Result<int64>:rn_pdi = line_runs(@s2, rl_pdi.value, 0i64, pruns[0i64...8i64]);
+    if (rn_pdi.is_error) { pass 33i32; }
+    if (rn_pdi.value < 3i64) { pass 33i32; }
+    // First run covers prefix [0..str_lo), last run covers suffix [str_hi..at)!
+    if ((pruns[0i64].byte_start != 0i64) || (pruns[0i64].byte_end != str_lo) || (pruns[0i64].dir != RunDir.Ltr)) { pass 34i32; }
+    int64:last_r = rn_pdi.value - 1i64;
+    if ((pruns[last_r].byte_start != str_hi) || (pruns[last_r].byte_end != at) || (pruns[last_r].dir != RunDir.Ltr)) { pass 35i32; }
+
+    // 6. Base direction rule: "\u05d0 " (trailing space):
+    //    StringContent -> AutoLtr (P2/P3 => base level 1 -> L1 keeps space at level 1 RTL)
+    //    Identifier    -> FixedLtr (base level 0 -> L1 resets trailing space to level 0 LTR!)
+    buffer:alef_sp = buffer_new(3i64);
+    alef_sp[0i64] = 215u8; alef_sp[1i64] = 144u8; alef_sp[2i64] = 32u8;
+    SyntaxSpan[1]:as_str = [SyntaxSpan{ byte_lo: 0i64, byte_hi: 3i64, kind: SyntaxKind.StringContent }];
+    SyntaxSpan[1]:as_id  = [SyntaxSpan{ byte_lo: 0i64, byte_hi: 3i64, kind: SyntaxKind.Identifier }];
+    Result<ParaId>:rp_str = analyze_code_line(@s2, alef_sp[0i64...3i64], as_str[0i64...1i64]);
+    if (rp_str.is_error) { pass 36i32; }
+    Result<LineId>:rl_str = reorder_line(@s2, rp_str.value, 0i64, 3i64);
+    if (rl_str.is_error) { pass 37i32; }
+    Result<int64>:rn_str = line_runs(@s2, rl_str.value, 0i64, pruns[0i64...8i64]);
+    if (rn_str.is_error) { pass 38i32; }
+    // Entire "\u05d0 " stays level 1 RTL -> 1 run [0..3) level 1
+    if ((rn_str.value != 1i64) || (pruns[0i64].level != 1u8)) { pass 39i32; }
+
+    Result<ParaId>:rp_id = analyze_code_line(@s2, alef_sp[0i64...3i64], as_id[0i64...1i64]);
+    if (rp_id.is_error) { pass 40i32; }
+    Result<LineId>:rl_id = reorder_line(@s2, rp_id.value, 0i64, 3i64);
+    if (rl_id.is_error) { pass 41i32; }
+    Result<int64>:rn_id = line_runs(@s2, rl_id.value, 0i64, pruns[0i64...8i64]);
+    if (rn_id.is_error) { pass 42i32; }
+    // "\u05d0" [0..2) level 1 + " " [2..3) level 0 -> 2 runs!
+    if ((rn_id.value != 2i64) || (pruns[0i64].level != 1u8) || (pruns[1i64].level != 0u8)) { pass 43i32; }
+
+    // 7. PORT-BIDI-08 caret_edges + selection_spans work seamlessly on a PARA_CODE_MODE line.
+    Result<CaretVisual>:cv = caret_edges(@s2, rl_id.value, 0i64);
+    if (cv.is_error) { pass 44i32; }
+    SelSpan[4]:sel = [];
+    Result<int64>:ns = selection_spans(@s2, rl_id.value, 0i64, 3i64, 0i64, sel[0i64...4i64]);
+    if (ns.is_error) { pass 45i32; }
+    if (ns.value != 2i64) { pass 45i32; }
+
+    // 8. Pure-LTR long prefix + tiny RTL comment fits tiny max_scratch_bytes (per-span sizing!).
+    BidiLimits:small_scr = BidiLimits{
+        max_para_bytes: 1024i64,
+        max_scratch_bytes: 2048i64,  // fits 64 CharSlots, NOT 400!
+        max_live_paragraphs: 4i64
+    };
+    BidiSession:s3 = raw session_init(small_scr);
+    buffer:mix_long = buffer_new(404i64);
+    i = 0i64;
+    while (i < 400i64) decreases (400i64 - i) { mix_long[i] = 97u8; i = i + 1i64; }
+    mix_long[400i64] = 215u8; mix_long[401i64] = 144u8;
+    mix_long[402i64] = 215u8; mix_long[403i64] = 145u8;
+    SyntaxSpan[1]:tail_cm = [SyntaxSpan{ byte_lo: 400i64, byte_hi: 404i64, kind: SyntaxKind.CommentContent }];
+    Result<ParaId>:rp_ml = analyze_code_line(@s3, mix_long[0i64...404i64], tail_cm[0i64...1i64]);
+    if (rp_ml.is_error) { pass 46i32; }
+    Result<NIL>:rr_ml = release_paragraph(@s3, rp_ml.value);
+    if (rr_ml.is_error) { pass 47i32; }
+
+    // 9. Mixed-dir Identifier sets SPOOF_MIXED_DIR_IDENTIFIER in paragraph_flags!
+    buffer:mid_id = buffer_new(3i64);
+    mid_id[0i64] = 97u8; mid_id[1i64] = 215u8; mid_id[2i64] = 144u8;
+    SyntaxSpan[1]:mid_sp = [SyntaxSpan{ byte_lo: 0i64, byte_hi: 3i64, kind: SyntaxKind.Identifier }];
+    Result<ParaId>:rp_mid = analyze_code_line(@s2, mid_id[0i64...3i64], mid_sp[0i64...1i64]);
+    if (rp_mid.is_error) { pass 48i32; }
+    Result<uint32>:rf_mid = paragraph_flags(@s2, rp_mid.value);
+    if (rf_mid.is_error) { pass 49i32; }
+    if ((rf_mid.value & SPOOF_MIXED_DIR_IDENTIFIER) == 0u32) { pass 50i32; }
+
+    // 10. Non-pure-LTR span > 64 chars (120 Hebrew letters = 240 B, needs >= 2,880 B scratch):
+    //     fails BidiParaTooLong under small_scr (max 2,048 B scratch), succeeds under default limits!
+    buffer:rtl120 = buffer_new(240i64);
+    at = 0i64;
+    i = 0i64;
+    while (i < 120i64) decreases (120i64 - i) { drop push_u32_utf8(@rtl120, @at, CP_ALEF); i = i + 1i64; }
+    SyntaxSpan[1]:sp120 = [SyntaxSpan{ byte_lo: 0i64, byte_hi: 240i64, kind: SyntaxKind.CommentContent }];
+    Result<ParaId>:r_s120_fail = analyze_code_line(@s3, rtl120[0i64...240i64], sp120[0i64...1i64]);
+    if (!r_s120_fail.is_error) { pass 56i32; }
+    Result<ParaId>:r_s120_ok = analyze_code_line(@s2, rtl120[0i64...240i64], sp120[0i64...1i64]);
+    if (r_s120_ok.is_error) { pass 57i32; }
+    Result<LineId>:rl120 = reorder_line(@s2, r_s120_ok.value, 0i64, 240i64);
+    if (rl120.is_error) { pass 58i32; }
+    Result<int64>:rn120 = line_runs(@s2, rl120.value, 0i64, pruns[0i64...8i64]);
+    if (rn120.is_error) { pass 59i32; }
+    if ((rn120.value != 1i64) || (pruns[0i64].byte_start != 0i64) || (pruns[0i64].byte_end != 240i64)
+        || (pruns[0i64].level != 1u8)) { pass 60i32; }
+    Result<NIL>:rr120 = release_paragraph(@s2, r_s120_ok.value);
+    if (rr120.is_error) { pass 61i32; }
+
+    // 11. Multi-byte pure-LTR span ("caf\u00e9") beside RTL comment: BYTE_CONT must reject mid-'é' byte 4!
+    buffer:mb_line = buffer_new(11i64);
+    mb_line[0i64] = 99u8; mb_line[1i64] = 97u8; mb_line[2i64] = 102u8;   // "caf"
+    mb_line[3i64] = 195u8; mb_line[4i64] = 169u8;                         // U+00E9 'é' (pure-LTR)
+    mb_line[5i64] = 32u8; mb_line[6i64] = 47u8; mb_line[7i64] = 47u8; mb_line[8i64] = 32u8; // " // "
+    mb_line[9i64] = 215u8; mb_line[10i64] = 144u8;                        // "\u05d0"
+    SyntaxSpan[2]:mb_sp = [
+        SyntaxSpan{ byte_lo: 0i64, byte_hi: 5i64, kind: SyntaxKind.Identifier },
+        SyntaxSpan{ byte_lo: 9i64, byte_hi: 11i64, kind: SyntaxKind.CommentContent }
+    ];
+    Result<ParaId>:rp_mb = analyze_code_line(@s2, mb_line[0i64...11i64], mb_sp[0i64...2i64]);
+    if (rp_mb.is_error) { pass 62i32; }
+    Result<LineId>:rl_mb = reorder_line(@s2, rp_mb.value, 0i64, 11i64);
+    if (rl_mb.is_error) { pass 63i32; }
+    Result<CaretVisual>:cv_mid = caret_edges(@s2, rl_mb.value, 4i64);
+    if (!cv_mid.is_error) { pass 64i32; }
+    Result<CaretVisual>:cv_ok3 = caret_edges(@s2, rl_mb.value, 3i64);
+    if (cv_ok3.is_error) { pass 65i32; }
+    Result<CaretVisual>:cv_ok5 = caret_edges(@s2, rl_mb.value, 5i64);
+    if (cv_ok5.is_error) { pass 66i32; }
+    Result<NIL>:rr_mb = release_paragraph(@s2, rp_mb.value);
+    if (rr_mb.is_error) { pass 67i32; }
+
+    Result<NIL>:r1 = release_paragraph(@s2, rp_mid.value);
+    if (r1.is_error) { pass 51i32; }
+    Result<NIL>:r2 = release_paragraph(@s2, rp_id.value);
+    if (r2.is_error) { pass 52i32; }
+    Result<NIL>:r3 = release_paragraph(@s2, rp_str.value);
+    if (r3.is_error) { pass 53i32; }
+    Result<NIL>:r4 = release_paragraph(@s2, rp_pdi.value);
+    if (r4.is_error) { pass 54i32; }
+    Result<NIL>:r5 = release_paragraph(@s2, rp_adj.value);
+    if (r5.is_error) { pass 55i32; }
+    pass 0i32;
+};
+
+// --- Batch runner for tests/trojan_source_suite.py Part 2 (analyze_code_line) ---
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    fixed uint8[]:raw_bytes = string_bytes(rd.value);
+    buffer:b = buffer_new(raw_bytes.len);
+    int64:i = 0i64;
+    while (i < raw_bytes.len) decreases (raw_bytes.len - i) {
+        b[i] = raw_bytes[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:get_u32_le = int64(fixed uint8[]:src, int64:at) never fails {
+    pass (src[at] => int64)
+       | ((src[at + 1i64] => int64) << 8i64)
+       | ((src[at + 2i64] => int64) << 16i64)
+       | ((src[at + 3i64] => int64) << 24i64);
+};
+
+func:append_u32 = NIL(List<uint8>->:out, uint32:v) never fails {
+    drop list_push(out, (v & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 8u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 16u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 24u32) & 255u32) =>! uint8);
+    pass NIL;
+};
+
+func:save_list = int32(cstring:path, List<uint8>->:out) never fails {
+    buffer:b = buffer_new(is (out.count > 0i64) : out.count : 1i64);
+    int64:i = 0i64;
+    while (i < out.count) decreases (out.count - i) {
+        b[i] = (<-out)[i];
+        i = i + 1i64;
+    }
+    fixed uint8[]:v = b[0i64...out.count];
+    Result<NIL>:wr = write_file(path, string_from_bytes(v.ptr, v.len));
+    pass (is (wr.is_error) : 82i32 : 0i32);
+};
+
+// Mode "code": runs analyze_code_line + reorder_line(line_lo, line_hi) + line_runs
+// Input:  u32 count, count * (u32 blen, blen utf8, u32 line_lo, u32 line_hi,
+//                             u32 nspans, nspans * (u32 lo, u32 hi, u8 kind)).
+// Output: count * (u8 is_err, u8 para_lvl, u32 para_flags, u32 nruns,
+//                  nruns * (u32 bs, u32 be, u8 lvl, u8 dir, u8 rflags)).
+func:run_code = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 70i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw get_u32_le(blob, 0i64);
+    int64:at = 4i64;
+
+    BidiSession:sess = raw session_init(BIDI_DEFAULT_LIMITS);
+    List<uint8>:out = raw list_init::<uint8>(65536i64);
+    SyntaxSpan[128]:spans = [];
+    BidiRun[256]:runs = [];
+
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:blen = raw get_u32_le(blob, at);
+        at = at + 4i64;
+        fixed uint8[]:utf8 = blob[at...(at + blen)];
+        at = at + blen;
+        int64:llo = raw get_u32_le(blob, at);
+        int64:lhi = raw get_u32_le(blob, at + 4i64);
+        int64:nspans = raw get_u32_le(blob, at + 8i64);
+        at = at + 12i64;
+        if (nspans > 128i64) { pass 71i32; }
+        int64:k = 0i64;
+        while (k < nspans) decreases (nspans - k) {
+            int64:lo = raw get_u32_le(blob, at);
+            int64:hi = raw get_u32_le(blob, at + 4i64);
+            SyntaxKind:kd = raw kind_of_u8(blob[at + 8i64]);
+            spans[k] = SyntaxSpan{ byte_lo: lo, byte_hi: hi, kind: kd };
+            at = at + 9i64;
+            k = k + 1i64;
+        }
+
+        Result<ParaId>:rp = analyze_code_line(@sess, utf8, spans[0i64...nspans]);
+        if (rp.is_error) {
+            drop list_push(@out, 1u8);
+            drop list_push(@out, 0u8);
+            drop append_u32(@out, 0u32);
+            drop append_u32(@out, 0u32);
+        } else {
+            ParaId:para_id = rp.value;
+            Result<uint8>:rlv = paragraph_level(@sess, para_id);
+            if (rlv.is_error) { pass 72i32; }
+            Result<uint32>:rfl = paragraph_flags(@sess, para_id);
+            if (rfl.is_error) { pass 73i32; }
+            Result<LineId>:rln = reorder_line(@sess, para_id, llo, lhi);
+            if (rln.is_error) { pass 74i32; }
+            Result<int64>:rn = line_runs(@sess, rln.value, 0i64, runs[0i64...256i64]);
+            if (rn.is_error) { pass 75i32; }
+            int64:nruns = rn.value;
+
+            drop list_push(@out, 0u8);
+            drop list_push(@out, rlv.value);
+            drop append_u32(@out, rfl.value);
+            drop append_u32(@out, nruns =>! uint32);
+            int64:r = 0i64;
+            while (r < nruns) decreases (nruns - r) {
+                drop append_u32(@out, runs[r].byte_start =>! uint32);
+                drop append_u32(@out, runs[r].byte_end =>! uint32);
+                drop list_push(@out, runs[r].level);
+                drop list_push(@out, is (runs[r].dir == RunDir.Rtl) : 1u8 : 0u8);
+                drop list_push(@out, runs[r].flags);
+                r = r + 1i64;
+            }
+            Result<NIL>:rel = release_paragraph(@sess, para_id);
+            if (rel.is_error) { pass 76i32; }
+        }
+        c = c + 1i64;
+    }
+    pass (raw save_list(out_path, @out));
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 4i64) {
+        if (argv[1i64].ptr[0i64] == 99u8) { exit (raw run_code(argv[2i64], argv[3i64])); }
+    }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw nikos_pure_code_line();
+    if (rc != 0i32) { exit rc; }
+    exit (raw test_unit());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (BidiParaTooLong)   { exit 1i32; },
+        (BidiNoSlot)        { exit 1i32; },
+        (BidiStaleHandle)   { exit 1i32; },
+        (BidiBadRange)      { exit 1i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

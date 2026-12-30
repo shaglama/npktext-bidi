@@ -65,7 +65,8 @@ func:veil_range = int64(int64:n, int64:lo, int64:hi) never fails {
     int64:v = n;
     int64:i = lo;
     while (i <= hi) decreases (hi - i) {
-        if ((i * i) % 7i64 == 3i64) { v = i; }
+        int64:far = i + 1000000i64;             // of 0 and 1 alone, NIKOS knows what their squares leave
+        if ((far * far) % 7i64 == 3i64) { v = i; }
         i = i + 1i64;
     }
     pass v;
